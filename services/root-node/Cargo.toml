@@ -22,6 +22,7 @@ oan-crypto.workspace = true
 oan-package.workspace = true
 oan-publication-events.workspace = true
 oan-protocol.workspace = true
+oan-runtime-client = { path = "../../../oan-protocol-common/crates/oan-runtime-client" }
 oan-service-security.workspace = true
 oan-storage.workspace = true
 reqwest.workspace = true

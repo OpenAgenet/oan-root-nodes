@@ -1,15 +1,24 @@
+#![recursion_limit = "256"]
+
 // Copyright (c) 2026 OpenAgenet contributors
 //
 // Initial author: JINLIANG XU
 // Email: jlxufly@gmail.com
 
+mod admission;
 mod config;
 mod runtime_config;
+use admission::{
+    build_root_discovery_binding, create_infrastructure_admission_challenge,
+    submit_infrastructure_admission_presentation, verify_business_binding,
+    verify_discovery_sync_confirmation, AdmissionCoordinator, AdmissionMode,
+    AdmissionRuntimeClient, AdmissionSession,
+};
 use config::*;
 
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -28,14 +37,21 @@ use oan_credentials::{
     OanIdentity, OanInfrastructureAuthorizationCredential,
 };
 use oan_crypto::{
-    build_data_integrity_proof, hash_json_with_suite, signing_key_from_private_key_jwk,
-    verify_did_document_proof, verify_did_document_proof_compatible_value_isolated,
-    verify_did_document_proof_standard_value_blocking, verify_oan_data_integrity, SigningKey,
-    VerifiedWireDidDocument,
+    build_data_integrity_proof, canonical_json_value, hash_json_with_suite, sign_bytes_multibase,
+    signing_key_from_private_key_jwk, verify_bytes_multibase, verify_did_document_proof,
+    verify_did_document_proof_compatible_value_isolated,
+    verify_did_document_proof_standard_value_blocking, verify_oan_data_integrity,
+    verifying_key_from_method, SigningKey, VerifiedWireDidDocument,
 };
 use oan_package::{
     hash_resource_metadata_with_suite, ResourceMetadata, ResourcePackage, ResourcePackageClaims,
     RootProof,
+};
+use oan_protocol::infrastructure_admission::{
+    InfrastructureAdmissionBinding, InfrastructureAdmissionChallengeRequest,
+    InfrastructureAdmissionGrant, InfrastructureAdmissionProof, InfrastructureNodeRole,
+    InfrastructureOperation, INFRASTRUCTURE_ADMISSION_BINDING_PROFILE,
+    INFRASTRUCTURE_ADMISSION_GRANT_PROFILE, MAX_ADMISSION_PRESENTATION_BYTES,
 };
 use oan_protocol::{
     validate_resource_routing_code, HealthResponse, InfrastructureAuthorizationVcIssuePayload,
@@ -152,6 +168,8 @@ struct AppState {
     admission_semaphore: Arc<Semaphore>,
     cdn_worker_notify: Arc<Notify>,
     discovery_worker_notify: Arc<Notify>,
+    infrastructure_admission: AdmissionCoordinator,
+    admission_runtime_client: Option<Arc<AdmissionRuntimeClient>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -852,6 +870,10 @@ async fn async_main(config: Config) -> Result<()> {
     )
     .await?;
     let event_publisher = EventPublisher::from_config(&config.events).await?;
+    let admission_runtime_client =
+        AdmissionRuntimeClient::from_config(&config.security.infrastructure_admission)
+            .map_err(|error| anyhow!(error))?
+            .map(Arc::new);
     let state = AppState {
         data,
         config: config.clone(),
@@ -892,6 +914,8 @@ async fn async_main(config: Config) -> Result<()> {
         )),
         cdn_worker_notify: Arc::new(Notify::new()),
         discovery_worker_notify: Arc::new(Notify::new()),
+        infrastructure_admission: AdmissionCoordinator::default(),
+        admission_runtime_client,
     };
 
     bootstrap_root_bulletin_from_json(&state).await?;
@@ -915,6 +939,16 @@ async fn async_main(config: Config) -> Result<()> {
         .route(
             "/root/infrastructure/authorization-vcs/issue",
             post(issue_infrastructure_authorization_vc),
+        )
+        .route(
+            "/root/infrastructure/admission/challenges",
+            post(create_infrastructure_admission_challenge),
+        )
+        .route(
+            "/root/infrastructure/admission/presentations",
+            post(submit_infrastructure_admission_presentation).layer(DefaultBodyLimit::max(
+                MAX_ADMISSION_PRESENTATION_BYTES as usize + 64 * 1024,
+            )),
         )
         .route("/root/resources/{did}", get(api_resource_detail))
         .route("/root/resources/{did}/versions", get(api_resource_versions))
@@ -5809,6 +5843,65 @@ async fn verify_resource_request_with_nonce_store(
     )
     .await
     .map_err(|err| err.to_string())?;
+    let admission_mode = state
+        .config
+        .security
+        .infrastructure_admission
+        .mode
+        .parse::<AdmissionMode>()?;
+    let upstream_envelope_digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(CryptoSuite::Ed25519Sha256, &request.upstream_auth)
+            .map_err(|error| error.to_string())?
+    );
+    if admission_mode != AdmissionMode::Disabled {
+        if let Some(binding) = request.admission_binding.as_ref() {
+            let proof_result = (|| {
+                let method = find_relationship_method(
+                    &registrar_document,
+                    VerificationRelationship::Authentication,
+                    Some(&binding.verification_method_id),
+                )
+                .map_err(|_| "admission_binding_invalid".to_owned())?;
+                let verifying_key = verifying_key_from_method(method)
+                    .map_err(|_| "admission_binding_invalid".to_owned())?;
+                let mut unsigned = serde_json::to_value(binding)
+                    .map_err(|_| "admission_binding_invalid".to_owned())?;
+                unsigned
+                    .as_object_mut()
+                    .ok_or_else(|| "admission_binding_invalid".to_owned())?
+                    .remove("proof");
+                let input = canonical_json_value(&json!({
+                    "profile": "oan-infrastructure-admission-signature-v1",
+                    "document": unsigned,
+                }));
+                verify_bytes_multibase(&verifying_key, input.as_bytes(), &binding.proof.proof_value)
+                    .map_err(|_| "admission_binding_invalid".to_owned())
+            })();
+            if admission_mode != AdmissionMode::Observe {
+                proof_result?;
+            }
+        }
+    }
+    verify_business_binding(
+        &state.infrastructure_admission,
+        admission_mode,
+        request.admission_binding.as_ref(),
+        &request.registrar_did,
+        &upstream_envelope_digest,
+        state
+            .config
+            .security
+            .infrastructure_admission
+            .optional_legacy_subjects
+            .contains(&request.registrar_did),
+        state
+            .config
+            .security
+            .trusted_upstream
+            .max_clock_skew_seconds,
+    )
+    .await?;
     request.submission.validate_shape()?;
     validate_resource_routing_code(&request.submission.resource_did, &request.registrar_did)?;
     Ok(())
@@ -6930,19 +7023,87 @@ async fn run_discovery_notify_cycle(state: &AppState) -> Result<Value> {
                     .unwrap_or(lease.target_cursor)
                     .min(lease.target_cursor)
                     .max(lease.delivered_cursor);
+                let mut notification = json!({
+                    "maxPublications": max_items,
+                    "cursorHint": batch_target_cursor,
+                    "items": summary_items
+                });
+                let admission_mode = state
+                    .config
+                    .security
+                    .infrastructure_admission
+                    .mode
+                    .parse::<AdmissionMode>()
+                    .map_err(|error| anyhow!(error))?;
+                let mut admission_session = None;
+                if admission_mode != AdmissionMode::Disabled {
+                    let session = state
+                        .infrastructure_admission
+                        .active_for_subject(
+                            &lease.discovery_did,
+                            InfrastructureNodeRole::Discovery,
+                        )
+                        .await;
+                    if let Some(session) = session {
+                        let binding = build_root_discovery_binding(&state, &session, &notification)?;
+                        notification["admissionEpoch"] = json!(session.grant.admission_epoch);
+                        notification["admissionBinding"] = serde_json::to_value(binding)?;
+                        admission_session = Some(session);
+                    } else if admission_mode == AdmissionMode::Required
+                        || (admission_mode == AdmissionMode::Optional
+                            && !state
+                                .config
+                                .security
+                                .infrastructure_admission
+                                .optional_legacy_subjects
+                                .contains(&lease.discovery_did))
+                    {
+                        mark_discovery_target_retry(
+                            &state,
+                            &lease.discovery_did,
+                            "admission_required",
+                            &lease.lease_owner,
+                        )
+                        .await?;
+                        return Ok(json!({
+                            "kind": "deferred",
+                            "discoveryDid": lease.discovery_did,
+                            "error": "admission_required"
+                        }));
+                    }
+                }
                 let response = state
                     .client
                     .post(&sync_url)
-                    .json(&json!({
-                        "maxPublications": max_items,
-                        "cursorHint": batch_target_cursor,
-                        "items": summary_items
-                    }))
+                    .json(&notification)
                     .send()
                     .await;
                 match response {
                     Ok(response) if response.status().is_success() => {
                         let response_body = response.json::<Value>().await.unwrap_or_else(|_| json!({}));
+                        if let Some(session) = admission_session.as_ref() {
+                            let confirmation = verify_discovery_sync_confirmation(
+                                &state,
+                                session,
+                                &response_body,
+                            );
+                            if admission_mode != AdmissionMode::Observe {
+                                if let Err(error) = confirmation {
+                                    mark_discovery_target_retry(
+                                        &state,
+                                        &lease.discovery_did,
+                                        "admission_binding_invalid",
+                                        &lease.lease_owner,
+                                    )
+                                    .await?;
+                                    return Ok(json!({
+                                        "kind": "deferred",
+                                        "discoveryDid": lease.discovery_did,
+                                        "error": error.to_string()
+                                    }));
+                                }
+                            }
+                        }
                         let delivered_cursor = response_body
                             .get("toCursor")
                             .and_then(Value::as_i64);

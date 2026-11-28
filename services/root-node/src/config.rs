@@ -105,6 +105,42 @@ pub(super) struct SecurityConfig {
     pub workers: WorkerSecurityConfig,
     #[serde(default)]
     pub trust_indexer: TrustIndexerConfig,
+    #[serde(default)]
+    pub infrastructure_admission: InfrastructureAdmissionConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InfrastructureAdmissionConfig {
+    #[serde(default = "default_infrastructure_admission_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub optional_legacy_subjects: Vec<String>,
+    #[serde(default)]
+    pub runtime_endpoint: Option<String>,
+    #[serde(default)]
+    pub runtime_bearer: Option<String>,
+    #[serde(default)]
+    pub runtime_owner_uid: Option<u32>,
+    #[serde(default)]
+    pub runtime_owner_pid: Option<u32>,
+}
+
+impl Default for InfrastructureAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_infrastructure_admission_mode(),
+            optional_legacy_subjects: Vec::new(),
+            runtime_endpoint: None,
+            runtime_bearer: None,
+            runtime_owner_uid: None,
+            runtime_owner_pid: None,
+        }
+    }
+}
+
+fn default_infrastructure_admission_mode() -> String {
+    "disabled".to_owned()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -368,6 +404,12 @@ pub(super) fn load_config_details(
         eprintln!("{warning}");
     }
     config.runtime.validate()?;
+    if !matches!(
+        config.security.infrastructure_admission.mode.as_str(),
+        "disabled" | "observe" | "optional" | "required"
+    ) {
+        return Err(anyhow!("invalid security.infrastructure_admission.mode"));
+    }
     super::validate_event_failure_mode(&config.events.failure_mode)
         .map_err(|_| anyhow!("unsupported_event_failure_mode (value hidden)"))?;
     if config.events.backend != "nats-jetstream" {
@@ -527,6 +569,30 @@ const FIELDS: &[oan_config::Field] = &[
     oan_config::Field {
         path: "security.trusted_upstream.nonce_ttl_seconds",
         kind: oan_config::Kind::I64,
+    },
+    oan_config::Field {
+        path: "security.infrastructure_admission.mode",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.infrastructure_admission.optional_legacy_subjects",
+        kind: oan_config::Kind::List,
+    },
+    oan_config::Field {
+        path: "security.infrastructure_admission.runtime_endpoint",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.infrastructure_admission.runtime_bearer",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.infrastructure_admission.runtime_owner_uid",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "security.infrastructure_admission.runtime_owner_pid",
+        kind: oan_config::Kind::U64,
     },
     oan_config::Field {
         path: "security.workers.enabled",
