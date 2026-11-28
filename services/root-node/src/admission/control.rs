@@ -52,6 +52,7 @@ pub(crate) async fn create_infrastructure_admission_challenge(
         InfrastructureNodeRole::Discovery => "discovery",
         InfrastructureNodeRole::VcIssuer => "vc-issuer",
     };
+    let (credential_type, required_claims) = admission_credential_requirement(request.role);
     let frame_request_id = format!("admission-request-{}", request.request_id);
     let response = runtime
         .call(json!({
@@ -68,9 +69,9 @@ pub(crate) async fn create_infrastructure_admission_challenge(
                     "sessionId": request.request_id,
                 },
                 "requiredCredentials": [{
-                    "type": "OANInfrastructureAuthorizationCredential",
+                    "type": credential_type,
                     "trustedIssuers": [state.root_did],
-                    "requiredClaims": ["/credentialSubject/id", "/credentialSubject/role", "/credentialSubject/endpoint"]
+                    "requiredClaims": required_claims
                 }],
                 "requestBinding": {
                     "profile": "oan-infrastructure-admission-request-binding-v1",
@@ -130,6 +131,64 @@ fn select_admission_cryptosuite(supported: &[String]) -> Option<String> {
             )
         })
         .cloned()
+}
+
+fn admission_credential_requirement(
+    role: InfrastructureNodeRole,
+) -> (&'static str, Vec<&'static str>) {
+    let mut claims = vec![
+        "/credentialSubject/id",
+        "/credentialSubject/role",
+        "/credentialSubject/endpoint",
+        "/credentialSubject/didDocumentHash",
+    ];
+    if role == InfrastructureNodeRole::VcIssuer {
+        claims.extend([
+            "/credentialSubject/authorizedCredentialTypes",
+            "/credentialSubject/credentialStatusEndpoint",
+            "/credentialSubject/governancePolicyHash",
+        ]);
+        (VC_ISSUER_AUTHORIZATION, claims)
+    } else {
+        claims.push("/credentialSubject/authorizedDomains");
+        (VC_INFRASTRUCTURE_AUTHORIZATION, claims)
+    }
+}
+
+fn validate_vc_issuer_verified_scope(
+    claims: &serde_json::Map<String, Value>,
+    authorized_credential_types: &[String],
+    credential_status_endpoint: Option<&str>,
+    governance_policy_hash: Option<&str>,
+) -> std::result::Result<(Vec<String>, String), ApiError> {
+    let claim_types: Vec<String> = claims
+        .get("authorizedCredentialTypes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::forbidden("admission_role_scope_mismatch"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| ApiError::forbidden("admission_role_scope_mismatch"))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let claim_status_endpoint = claims
+        .get("credentialStatusEndpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::forbidden("admission_role_scope_mismatch"))?
+        .to_owned();
+    let claim_policy_hash = claims
+        .get("governancePolicyHash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::forbidden("admission_role_scope_mismatch"))?;
+    if authorized_credential_types != claim_types
+        || credential_status_endpoint != Some(claim_status_endpoint.as_str())
+        || governance_policy_hash != Some(claim_policy_hash)
+    {
+        return Err(ApiError::forbidden("admission_role_scope_mismatch"));
+    }
+    Ok((claim_types, claim_status_endpoint))
 }
 
 
@@ -297,6 +356,32 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
                 .collect()
         })
         .unwrap_or_default();
+    let (authorized_credential_types, credential_status_endpoint) =
+        if pending.request.role == InfrastructureNodeRole::VcIssuer {
+            let authorization = state
+                .authorization_state
+                .lock()
+                .map_err(|_| ApiError::forbidden("admission_state_unavailable"))?;
+            let trusted = authorization
+                .vc_issuers
+                .get(&pending.request.subject_did)
+                .ok_or_else(|| ApiError::forbidden("admission_governance_inactive"))?;
+            let (claim_types, claim_status_endpoint) = validate_vc_issuer_verified_scope(
+                claims,
+                &trusted.authorized_credential_types,
+                trusted.credential_status_endpoint.as_deref(),
+                trusted.governance_policy_hash.as_deref(),
+            )?;
+            (Some(claim_types), Some(claim_status_endpoint))
+        } else {
+            if claims.get("authorizedCredentialTypes").is_some()
+                || claims.get("credentialStatusEndpoint").is_some()
+                || claims.get("governancePolicyHash").is_some()
+            {
+                return Err(ApiError::forbidden("admission_role_scope_mismatch"));
+            }
+            (None, None)
+        };
     let presentation_digest = result
         .get("presentationDigest")
         .and_then(Value::as_str)
@@ -333,13 +418,23 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
         "credentialDigests": credential_digests,
         "governanceVersion": claims.get("governanceVersion").and_then(Value::as_str).unwrap_or("current"),
         "policyVersion": "infrastructure-v1",
-        "credentialPolicyVersion": "infrastructure-authorization-v1",
+        "credentialPolicyVersion": if pending.request.role == InfrastructureNodeRole::VcIssuer {
+            "vc-issuer-authorization-v1"
+        } else {
+            "infrastructure-authorization-v1"
+        },
         "admissionEpoch": issued.timestamp_millis().max(0) as u64,
         "issuedAt": issued.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "expiresAt": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "reauthenticateAfter": reauthenticate.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "rootDid": state.root_did,
     });
+    if let Some(values) = authorized_credential_types {
+        grant_value["authorizedCredentialTypes"] = json!(values);
+    }
+    if let Some(value) = credential_status_endpoint {
+        grant_value["credentialStatusEndpoint"] = json!(value);
+    }
     let signature_input = canonical_json_value(&json!({
         "profile": "oan-infrastructure-admission-signature-v1",
         "document": grant_value,

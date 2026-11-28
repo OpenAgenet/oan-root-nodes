@@ -33,8 +33,11 @@ use oan_core::{
 };
 use oan_credentials::{
     sign_credential_data_integrity, validate_infrastructure_authorization_credential,
-    CredentialProof, CredentialStatusReference, InfrastructureAuthorizationCredentialSubject,
-    OanIdentity, OanInfrastructureAuthorizationCredential,
+    CredentialProof, CredentialSchemaReference, CredentialStatusReference,
+    InfrastructureAuthorizationCredentialSubject, OanIdentity,
+    OanInfrastructureAuthorizationCredential, VC_INFRASTRUCTURE_AUTHORIZATION,
+    VC_INFRASTRUCTURE_AUTHORIZATION_STATUS, VC_ISSUER_AUTHORIZATION,
+    VC_ISSUER_AUTHORIZATION_SCHEMA,
 };
 use oan_crypto::{
     build_data_integrity_proof, canonical_json_value, hash_json_with_suite, sign_bytes_multibase,
@@ -56,10 +59,10 @@ use oan_protocol::infrastructure_admission::{
 use oan_protocol::{
     validate_resource_routing_code, HealthResponse, InfrastructureAuthorizationVcIssuePayload,
     InfrastructureAuthorizationVcIssueRequest, ResourceVerifyAndPublishRequest,
-    RootAuthorizeRequest, PATH_ROOT_INFRASTRUCTURE_AUTHORIZATION_VCS_ISSUE,
-    PATH_ROOT_RESOURCES_VERIFY_AND_PUBLISH, PURPOSE_CONTROLLER_AUTHORIZATION_REGISTRATION,
-    PURPOSE_INFRASTRUCTURE_AUTHORIZATION_VC_ISSUE, PURPOSE_RESOURCE_REGISTRATION,
-    PURPOSE_VERIFY_AND_PUBLISH,
+    RootAuthorizeRequest, VcIssuerAuthorizationPolicy,
+    PATH_ROOT_INFRASTRUCTURE_AUTHORIZATION_VCS_ISSUE, PATH_ROOT_RESOURCES_VERIFY_AND_PUBLISH,
+    PURPOSE_CONTROLLER_AUTHORIZATION_REGISTRATION, PURPOSE_INFRASTRUCTURE_AUTHORIZATION_VC_ISSUE,
+    PURPOSE_RESOURCE_REGISTRATION, PURPOSE_VERIFY_AND_PUBLISH,
 };
 use oan_publication_events::{CdnPublishRequestedEvent, CdnPublishRequestedEventInput};
 use oan_service_security::{
@@ -645,6 +648,12 @@ struct NodeAuthorizationState {
     did_document_snapshot: Option<DidDocument>,
     #[serde(rename = "authorizedDomains", alias = "authorized_domains", default)]
     authorized_domains: Vec<String>,
+    #[serde(rename = "authorizedCredentialTypes", default)]
+    authorized_credential_types: Vec<String>,
+    #[serde(rename = "credentialStatusEndpoint", default)]
+    credential_status_endpoint: Option<String>,
+    #[serde(rename = "governancePolicyHash", default)]
+    governance_policy_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1511,6 +1520,21 @@ async fn refresh_root_authorization_vc(
         .iter()
         .find(|service| service.service_type == endpoint)
         .map(|service| service.service_endpoint.clone());
+    let vc_issuer_policy = if subject_type == GovernanceSubjectType::VcIssuer {
+        let entry = authorization_state
+            .vc_issuers
+            .get(did)
+            .ok_or_else(|| anyhow!("governance_subject_snapshot_missing:{did}"))?;
+        Some(VcIssuerAuthorizationPolicy {
+            authorized_credential_types: entry.authorized_credential_types.clone(),
+            credential_status_endpoint: entry
+                .credential_status_endpoint
+                .clone()
+                .ok_or_else(|| anyhow!("vc_issuer_status_endpoint_missing:{did}"))?,
+        })
+    } else {
+        None
+    };
     validate_infrastructure_did_prefix(&state.root_did, subject_type, did)
         .map_err(|error| anyhow!("governance_snapshot_invalid:{error}"))?;
     validate_infrastructure_suffix_prefix_unique(state, subject_type, did)
@@ -1550,7 +1574,10 @@ async fn refresh_root_authorization_vc(
             Vec::new()
         },
         endpoint,
+        vc_issuer_policy,
     };
+    validate_governance_subject_binding(subject_type, &payload, &stable_hash, subject)
+        .map_err(|error| anyhow!("governance_subject_binding_invalid:{did}:{error}"))?;
     let credential =
         build_infrastructure_authorization_credential(state, subject_type, &payload, &stable_hash)
             .await?;
@@ -1813,6 +1840,54 @@ fn validate_governance_subject_binding(
         if payload_domains != chain_domains {
             return Err("governance_authorized_domains_mismatch".to_owned());
         }
+    }
+    if subject_type == GovernanceSubjectType::VcIssuer {
+        let policy = payload
+            .vc_issuer_policy
+            .as_ref()
+            .ok_or_else(|| "vc_issuer_policy_required".to_owned())?;
+        validate_vc_issuer_policy(policy)?;
+        let policy_hash = format!(
+            "sha256:{}",
+            hash_json_with_suite(CryptoSuite::Ed25519Sha256, policy)
+                .map_err(|_| "vc_issuer_policy_hash_failed".to_owned())?
+        );
+        if normalize_chain_metadata_hash(&subject.policy_hash) != policy_hash {
+            return Err("governance_vc_issuer_policy_hash_mismatch".to_owned());
+        }
+    } else if payload.vc_issuer_policy.is_some() {
+        return Err("vc_issuer_policy_forbidden".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_vc_issuer_policy(
+    policy: &VcIssuerAuthorizationPolicy,
+) -> std::result::Result<(), String> {
+    if policy.authorized_credential_types.is_empty()
+        || policy.authorized_credential_types.len() > 64
+        || policy
+            .authorized_credential_types
+            .iter()
+            .any(|value| value.trim().is_empty() || value != value.trim() || value.len() > 256)
+        || policy
+            .authorized_credential_types
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+    {
+        return Err("vc_issuer_authorized_credential_types_invalid".to_owned());
+    }
+    let endpoint = reqwest::Url::parse(&policy.credential_status_endpoint)
+        .map_err(|_| "vc_issuer_status_endpoint_invalid".to_owned())?;
+    if endpoint.scheme() != "https"
+        || endpoint.host_str().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || endpoint.as_str() != policy.credential_status_endpoint
+    {
+        return Err("vc_issuer_status_endpoint_invalid".to_owned());
     }
     Ok(())
 }
@@ -3075,6 +3150,9 @@ async fn authorize_registrar(
             did_document_hash,
             did_document_snapshot: Some(request.did_document),
             authorized_domains,
+            authorized_credential_types: Vec::new(),
+            credential_status_endpoint: None,
+            governance_policy_hash: None,
         },
         &request.target_role,
         None,
@@ -3189,6 +3267,19 @@ async fn issue_infrastructure_authorization_vc(
                     } else {
                         Vec::new()
                     },
+                    authorized_credential_types: request
+                        .payload
+                        .vc_issuer_policy
+                        .as_ref()
+                        .map(|policy| policy.authorized_credential_types.clone())
+                        .unwrap_or_default(),
+                    credential_status_endpoint: request
+                        .payload
+                        .vc_issuer_policy
+                        .as_ref()
+                        .map(|policy| policy.credential_status_endpoint.clone()),
+                    governance_policy_hash: (subject_type == GovernanceSubjectType::VcIssuer)
+                        .then(|| normalize_chain_metadata_hash(&governance_subject.policy_hash)),
                 },
                 subject_type.label(),
                 None,
@@ -3978,20 +4069,41 @@ async fn api_credential_status(
     let entry = authorization_state
         .registrars
         .get(&subject_did)
-        .map(|value| (&value.status, &value.updated_at, &value.did_document_hash))
+        .map(|value| {
+            (
+                &value.status,
+                &value.updated_at,
+                &value.did_document_hash,
+                None,
+            )
+        })
         .or_else(|| {
             authorization_state
                 .discovery_nodes
                 .get(&subject_did)
-                .map(|value| (&value.status, &value.updated_at, &value.did_document_hash))
+                .map(|value| {
+                    (
+                        &value.status,
+                        &value.updated_at,
+                        &value.did_document_hash,
+                        None,
+                    )
+                })
         })
         .or_else(|| {
             authorization_state
                 .vc_issuers
                 .get(&subject_did)
-                .map(|value| (&value.status, &value.updated_at, &value.did_document_hash))
+                .map(|value| {
+                    (
+                        &value.status,
+                        &value.updated_at,
+                        &value.did_document_hash,
+                        Some(value),
+                    )
+                })
         });
-    let Some((status, updated_at, did_document_hash)) = entry else {
+    let Some((status, updated_at, did_document_hash, vc_issuer)) = entry else {
         return Ok(Json(json!({
             "issuerDid": state.root_did,
             "credentialId": credential_id,
@@ -4008,7 +4120,7 @@ async fn api_credential_status(
         .rev()
         .find(|event| event.core.subject_did == subject_did)
         .map(|event| event.core.sequence);
-    Ok(Json(json!({
+    let mut response = json!({
         "issuerDid": state.root_did,
         "credentialId": credential_id,
         "subjectDid": subject_did,
@@ -4016,7 +4128,15 @@ async fn api_credential_status(
         "observedAt": updated_at,
         "didDocumentHash": did_document_hash,
         "eventSequence": event_sequence,
-    })))
+    });
+    if let Some(value) = vc_issuer {
+        response["vcIssuerAuthorization"] = json!({
+            "authorizedCredentialTypes": value.authorized_credential_types,
+            "credentialStatusEndpoint": value.credential_status_endpoint,
+            "governancePolicyHash": value.governance_policy_hash,
+        });
+    }
+    Ok(Json(response))
 }
 
 async fn api_discovery_nodes(State(state): State<AppState>) -> ApiResult<Value> {
@@ -4626,6 +4746,17 @@ async fn validate_authorization_vc_issue_request(
     {
         return Err("vc_issuer_authorized_domains_forbidden".to_owned());
     }
+    if subject_type == GovernanceSubjectType::VcIssuer {
+        validate_vc_issuer_policy(
+            request
+                .payload
+                .vc_issuer_policy
+                .as_ref()
+                .ok_or_else(|| "vc_issuer_policy_required".to_owned())?,
+        )?;
+    } else if request.payload.vc_issuer_policy.is_some() {
+        return Err("vc_issuer_policy_forbidden".to_owned());
+    }
     if let Some(claimed_hash) =
         did_document_chain_governance_stable_hash(&request.payload.did_document)
     {
@@ -4848,7 +4979,7 @@ async fn build_infrastructure_authorization_credential(
                 .as_deref()
                 .unwrap_or("http://127.0.0.1:8000")
         ),
-        status_type: "OANChainGovernanceBackedAuthorizationStatus2026".to_owned(),
+        status_type: VC_INFRASTRUCTURE_AUTHORIZATION_STATUS.to_owned(),
         credential_id: Some(credential_id.clone()),
         subject_did: Some(payload.subject_did.clone()),
         issuer_did: Some(state.root_did.clone()),
@@ -4856,6 +4987,22 @@ async fn build_infrastructure_authorization_credential(
         updated_at: Some(issuance_date),
         extra: Default::default(),
     };
+    let vc_issuer_policy = if subject_type == GovernanceSubjectType::VcIssuer {
+        Some(
+            payload
+                .vc_issuer_policy
+                .as_ref()
+                .ok_or_else(|| anyhow!("vc_issuer_policy_required"))?,
+        )
+    } else {
+        None
+    };
+    let governance_policy_hash = vc_issuer_policy
+        .map(|policy| {
+            hash_json_with_suite(CryptoSuite::Ed25519Sha256, policy)
+                .map(|value| format!("sha256:{value}"))
+        })
+        .transpose()?;
     let subject = InfrastructureAuthorizationCredentialSubject {
         id: payload.subject_did.clone(),
         role: subject_type.label().to_owned(),
@@ -4864,6 +5011,11 @@ async fn build_infrastructure_authorization_credential(
         endpoint: payload.endpoint.clone(),
         authorized_domains: payload.authorized_domains.clone(),
         did_document_hash: did_document_stable_hash.to_owned(),
+        authorized_credential_types: vc_issuer_policy
+            .map(|policy| policy.authorized_credential_types.clone()),
+        credential_status_endpoint: vc_issuer_policy
+            .map(|policy| policy.credential_status_endpoint.clone()),
+        governance_policy_hash,
     };
     let unsigned = OanInfrastructureAuthorizationCredential {
         context: vec![
@@ -4874,14 +5026,23 @@ async fn build_infrastructure_authorization_credential(
         id: Some(credential_id),
         credential_type: vec![
             "VerifiableCredential".to_owned(),
-            "OANInfrastructureAuthorizationCredential".to_owned(),
+            if subject_type == GovernanceSubjectType::VcIssuer {
+                VC_ISSUER_AUTHORIZATION.to_owned()
+            } else {
+                VC_INFRASTRUCTURE_AUTHORIZATION.to_owned()
+            },
         ],
         issuer: state.root_did.clone(),
         issuance_date,
         expiration_date: None,
         credential_subject: subject,
         credential_status: Some(credential_status),
-        credential_schema: None,
+        credential_schema: (subject_type == GovernanceSubjectType::VcIssuer).then(|| {
+            CredentialSchemaReference {
+                id: VC_ISSUER_AUTHORIZATION_SCHEMA.to_owned(),
+                schema_type: "JsonSchema2020".to_owned(),
+            }
+        }),
         proof: CredentialProof {
             proof_type: "Ed25519Signature2020".to_owned(),
             created: issuance_date,
@@ -6422,7 +6583,7 @@ fn update_authorization_state(
                     .insert(did.to_owned(), entry);
             }
         }
-        "vc-issuer" | "VC Issuer" => {
+        "vc_issuer" | "vc-issuer" | "VC Issuer" | "third-party-vc-issuer" => {
             authorization_state.vc_issuers.insert(did.to_owned(), entry);
         }
         _ => {
