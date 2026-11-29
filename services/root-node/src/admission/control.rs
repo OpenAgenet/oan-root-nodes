@@ -54,6 +54,24 @@ pub(crate) async fn create_infrastructure_admission_challenge(
     };
     let (credential_type, required_claims) = admission_credential_requirement(request.role);
     let frame_request_id = format!("admission-request-{}", request.request_id);
+    let presentation_target = format!(
+        "{}/root/infrastructure/admission/presentations",
+        state
+            .config
+            .server
+            .endpoint
+            .as_deref()
+            .ok_or_else(|| ApiError::internal(anyhow!("root_endpoint_unavailable")))?
+            .trim_end_matches('/')
+    );
+    let request_binding = admission_request_binding(
+        &presentation_target,
+        &state.root_did,
+        &request,
+        &challenge_digest,
+        role,
+        &vp_cryptosuite,
+    );
     let response = runtime
         .call(json!({
             "schemaVersion": "1",
@@ -64,8 +82,9 @@ pub(crate) async fn create_infrastructure_admission_challenge(
                     "identityRef": "root",
                     "peerDid": request.subject_did,
                     "purpose": "infrastructure-node-admission",
-                    "protocol": "http",
-                    "operation": "infrastructure.admission.connect",
+                    "protocol": "oan-infrastructure-admission",
+                    "protocolVersion": "1.0",
+                    "operation": "infrastructure.admission.establish",
                     "sessionId": request.request_id,
                 },
                 "requiredCredentials": [{
@@ -73,18 +92,7 @@ pub(crate) async fn create_infrastructure_admission_challenge(
                     "trustedIssuers": [state.root_did],
                     "requiredClaims": required_claims
                 }],
-                "requestBinding": {
-                    "profile": "oan-infrastructure-admission-request-binding-v1",
-                    "instanceId": request.instance_id,
-                    "bootId": request.boot_id,
-                    "verificationMethodId": request.verification_method_id,
-                    "role": role,
-                    "challengeRequestDigest": challenge_digest,
-                    "vpCryptosuite": vp_cryptosuite,
-                    "credentialCryptosuites": [vp_cryptosuite],
-                    "maxPresentationBytes": 16 * 1024 * 1024,
-                    "maxCredentials": 64
-                },
+                "requestBinding": request_binding,
                 "lifetimeMs": 60_000,
                 "idempotencyKey": request.idempotency_key,
                 "policyVersion": "infrastructure-v1"
@@ -119,6 +127,35 @@ pub(crate) async fn create_infrastructure_admission_challenge(
         "requestId": request.request_id,
         "signedPresentationRequest": signed_request,
     })))
+}
+
+fn admission_request_binding(
+    presentation_target: &str,
+    root_did: &str,
+    request: &InfrastructureAdmissionChallengeRequest,
+    challenge_digest: &str,
+    role: &str,
+    vp_cryptosuite: &str,
+) -> Value {
+    json!({
+        "httpMethod": "POST",
+        "target": presentation_target,
+        "contentType": "application/vp",
+        "businessPayloadDigest": challenge_digest,
+        "serviceRef": format!("{root_did}#admission"),
+        "infrastructureAdmission": {
+            "profile": "oan-infrastructure-admission-request-binding-v1",
+            "instanceId": request.instance_id,
+            "bootId": request.boot_id,
+            "verificationMethodId": request.verification_method_id,
+            "role": role,
+            "challengeRequestDigest": challenge_digest,
+            "vpCryptosuite": vp_cryptosuite,
+            "credentialCryptosuites": [vp_cryptosuite],
+            "maxPresentationBytes": 16 * 1024 * 1024,
+            "maxCredentials": 64
+        }
+    })
 }
 
 fn select_admission_cryptosuite(supported: &[String]) -> Option<String> {
@@ -240,8 +277,9 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
                     "identityRef": "root",
                     "peerDid": pending.request.subject_did,
                     "purpose": "infrastructure-node-admission",
-                    "protocol": "http",
-                    "operation": "infrastructure.admission.connect",
+                    "protocol": "oan-infrastructure-admission",
+                    "protocolVersion": "1.0",
+                    "operation": "infrastructure.admission.establish",
                     "sessionId": pending.request.request_id,
                 },
                 "presentation": submission.presentation,
@@ -282,8 +320,9 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
                     "identityRef": "root",
                     "peerDid": pending.request.subject_did,
                     "purpose": "infrastructure-node-admission",
-                    "protocol": "http",
-                    "operation": "infrastructure.admission.connect",
+                    "protocol": "oan-infrastructure-admission",
+                    "protocolVersion": "1.0",
+                    "operation": "infrastructure.admission.establish",
                     "sessionId": pending.request.request_id,
                 },
                 "receiptId": receipt_id,
