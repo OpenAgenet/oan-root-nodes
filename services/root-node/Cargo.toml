@@ -26,6 +26,7 @@ oan-runtime-client = { path = "../../../oan-protocol-common/crates/oan-runtime-c
 oan-service-security.workspace = true
 oan-storage.workspace = true
 reqwest.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

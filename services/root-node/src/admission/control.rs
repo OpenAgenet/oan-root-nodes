@@ -161,12 +161,7 @@ fn admission_request_binding(
 fn select_admission_cryptosuite(supported: &[String]) -> Option<String> {
     supported
         .iter()
-        .find(|value| {
-            matches!(
-                value.as_str(),
-                "oan-eddsa-jcs-2026" | "oan-sm2-sm3-jcs-2026"
-            )
-        })
+        .find(|value| matches!(value.as_str(), "eddsa-jcs-2022" | "oan-sm2-sm3-jcs-2026"))
         .cloned()
 }
 
@@ -484,7 +479,7 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
         proof_type: "DataIntegrityProof".to_owned(),
         cryptosuite: match state.signing_key.crypto_suite() {
             CryptoSuite::Sm2Sm3 => "oan-sm2-sm3-jcs-2026".to_owned(),
-            _ => "oan-eddsa-jcs-2026".to_owned(),
+            _ => "eddsa-jcs-2022".to_owned(),
         },
         verification_method: format!("{}#key-1", state.root_did),
         proof_purpose: "assertionMethod".to_owned(),
@@ -623,7 +618,7 @@ pub(crate) fn build_root_discovery_binding(
         proof_type: "DataIntegrityProof".to_owned(),
         cryptosuite: match state.signing_key.crypto_suite() {
             CryptoSuite::Sm2Sm3 => "oan-sm2-sm3-jcs-2026".to_owned(),
-            _ => "oan-eddsa-jcs-2026".to_owned(),
+            _ => "eddsa-jcs-2022".to_owned(),
         },
         verification_method: verification_method_id,
         proof_purpose: "authentication".to_owned(),

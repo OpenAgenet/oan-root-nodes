@@ -32,10 +32,12 @@ use oan_core::{
     VerificationMethod,
 };
 use oan_credentials::{
-    sign_credential_data_integrity, validate_infrastructure_authorization_credential,
-    CredentialProof, CredentialSchemaReference, CredentialStatusReference,
+    sign_eddsa_jcs_credential, validate_infrastructure_authorization_credential,
+    CredentialGenerationRecord, CredentialGenerationStatus, CredentialIssuanceIntent,
+    CredentialIssuanceIntentStatus, CredentialIssuanceLedger, CredentialProof,
+    CredentialSchemaReference, CredentialStatusReference,
     InfrastructureAuthorizationCredentialSubject, OanIdentity,
-    OanInfrastructureAuthorizationCredential, VC_INFRASTRUCTURE_AUTHORIZATION,
+    OanInfrastructureAuthorizationCredential, OAN_VC_CONTEXTS, VC_INFRASTRUCTURE_AUTHORIZATION,
     VC_INFRASTRUCTURE_AUTHORIZATION_STATUS, VC_ISSUER_AUTHORIZATION,
     VC_ISSUER_AUTHORIZATION_SCHEMA,
 };
@@ -57,7 +59,8 @@ use oan_protocol::infrastructure_admission::{
     INFRASTRUCTURE_ADMISSION_GRANT_PROFILE, MAX_ADMISSION_PRESENTATION_BYTES,
 };
 use oan_protocol::{
-    validate_resource_routing_code, HealthResponse, InfrastructureAuthorizationVcIssuePayload,
+    validate_resource_routing_code, CredentialIssueControl, CredentialIssueOperation,
+    HealthResponse, InfrastructureAuthorizationVcIssuePayload,
     InfrastructureAuthorizationVcIssueRequest, ResourceVerifyAndPublishRequest,
     RootAuthorizeRequest, VcIssuerAuthorizationPolicy,
     PATH_ROOT_INFRASTRUCTURE_AUTHORIZATION_VCS_ISSUE, PATH_ROOT_RESOURCES_VERIFY_AND_PUBLISH,
@@ -94,6 +97,8 @@ use tokio::{
     task::JoinSet,
 };
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
+
+static ROOT_CREDENTIAL_ISSUANCE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 mod repository;
 mod request_nonce_store;
@@ -616,6 +621,17 @@ struct AuthorizationState {
     vc_issuers: BTreeMap<String, NodeAuthorizationState>,
     #[serde(default)]
     governance_projections: BTreeMap<String, GovernanceProjection>,
+    #[serde(default)]
+    credential_issuance: BTreeMap<String, RootCredentialIssuanceState>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RootCredentialIssuanceState {
+    #[serde(flatten)]
+    ledger: CredentialIssuanceLedger,
+    #[serde(default)]
+    responses: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -710,6 +726,13 @@ impl ApiError {
     fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
             message: message.into(),
         }
     }
@@ -940,6 +963,10 @@ async fn async_main(config: Config) -> Result<()> {
         .route("/bulletin", get(bulletin))
         .route("/root/status", get(api_status))
         .route("/v1/credentials/status", get(api_credential_status))
+        .route(
+            "/credentials/{status_id}/status",
+            get(api_credential_status_by_id),
+        )
         .route("/root/registrars", get(api_registrars))
         .route("/root/registrars/{did}", get(api_registrar_detail))
         .route("/root/discovery-nodes", get(api_discovery_nodes))
@@ -1575,15 +1602,11 @@ async fn refresh_root_authorization_vc(
         },
         endpoint,
         vc_issuer_policy,
+        issuance: root_issue_control(state, did),
     };
     validate_governance_subject_binding(subject_type, &payload, &stable_hash, subject)
         .map_err(|error| anyhow!("governance_subject_binding_invalid:{did}:{error}"))?;
-    let credential =
-        build_infrastructure_authorization_credential(state, subject_type, &payload, &stable_hash)
-            .await?;
-    state
-        .data
-        .write(root_authorization_vc_path(did), &credential)?;
+    issue_root_authorization_credential(state, subject_type, &payload, &stable_hash).await?;
     Ok(())
 }
 
@@ -1592,6 +1615,38 @@ fn root_authorization_vc_path(did: &str) -> String {
         "root-authorization-vcs/{}.json",
         did_to_file_name(did).trim_end_matches(".json")
     )
+}
+
+fn root_issue_control(state: &AppState, did: &str) -> CredentialIssueControl {
+    let current_credential_id = current_authorization_state(state)
+        .credential_issuance
+        .get(did)
+        .and_then(|issuance| issuance.ledger.current_credential_id.clone())
+        .or_else(|| {
+            state
+                .data
+                .read::<Value>(root_authorization_vc_path(did))
+                .ok()
+                .and_then(|credential| {
+                    oan_credentials::validate_current_credential_structure(&credential)
+                        .ok()
+                        .and_then(|_| {
+                            credential
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                })
+        });
+    CredentialIssueControl {
+        operation: if current_credential_id.is_some() {
+            CredentialIssueOperation::Reissue
+        } else {
+            CredentialIssueOperation::InitialIssue
+        },
+        current_credential_id,
+        idempotency_key: request_id("root-credential-issue"),
+    }
 }
 
 async fn root_authorization_vc_is_valid(
@@ -3243,7 +3298,7 @@ async fn issue_infrastructure_authorization_vc(
     let _indexer_status = fetch_trust_indexer_status(&state)
         .await
         .map_err(ApiError::forbidden)?;
-    let credential = build_infrastructure_authorization_credential(
+    let credential = issue_root_authorization_credential(
         &state,
         subject_type,
         &request.payload,
@@ -4139,6 +4194,42 @@ async fn api_credential_status(
     Ok(Json(response))
 }
 
+async fn api_credential_status_by_id(
+    State(state): State<AppState>,
+    AxumPath(status_id): AxumPath<String>,
+) -> ApiResult<Value> {
+    if status_id.len() != 32 || !status_id.bytes().all(|value| value.is_ascii_hexdigit()) {
+        return Err(ApiError::not_found("credential_status_not_found"));
+    }
+    let authorization_state = current_authorization_state(&state);
+    for (subject_did, issuance) in authorization_state.credential_issuance {
+        if let Some(generation) = issuance
+            .ledger
+            .credentials
+            .values()
+            .find(|generation| generation.status_id == status_id)
+        {
+            let updated_at = generation
+                .replacement_credential_id
+                .as_ref()
+                .and_then(|replacement_id| issuance.ledger.credentials.get(replacement_id))
+                .map(|replacement| replacement.issued_at)
+                .unwrap_or(generation.issued_at);
+            return Ok(Json(json!({
+                "issuerDid": state.root_did,
+                "credentialId": generation.credential_id,
+                "subjectDid": subject_did,
+                "state": generation.status,
+                "reasonCode": generation.reason,
+                "replacementCredentialId": generation.replacement_credential_id,
+                "updatedAt": updated_at,
+                "nextUpdate": Utc::now() + chrono::Duration::seconds(30),
+            })));
+        }
+    }
+    Err(ApiError::not_found("credential_status_not_found"))
+}
+
 async fn api_discovery_nodes(State(state): State<AppState>) -> ApiResult<Value> {
     let authorization_state = current_authorization_state(&state);
     let items: Vec<Value> = authorization_state
@@ -4688,6 +4779,7 @@ async fn validate_authorization_vc_issue_request(
     subject_type: GovernanceSubjectType,
     did_document_stable_hash: &str,
 ) -> std::result::Result<(), String> {
+    request.payload.issuance.validate()?;
     if request.payload.subject_did.trim().is_empty() {
         return Err("missing_subject_did".to_owned());
     }
@@ -4957,34 +5049,324 @@ fn did_document_chain_governance_stable_hash(did_document: &DidDocument) -> Opti
         .map(ToOwned::to_owned)
 }
 
-async fn build_infrastructure_authorization_credential(
+async fn root_credential_issuance_fact_digest(
+    state: &AppState,
+    subject_type: GovernanceSubjectType,
+    payload: &InfrastructureAuthorizationVcIssuePayload,
+    did_document_stable_hash: &str,
+) -> Result<String> {
+    if !state.config.security.trust_indexer.enabled {
+        return Ok(did_document_stable_hash.to_owned());
+    }
+    let governance = ensure_governance_active(state, subject_type, &payload.subject_did)
+        .await
+        .map_err(|error| anyhow!(error))?;
+    let subject = fetch_governance_subject_record(state, subject_type, &payload.subject_did)
+        .await
+        .map_err(|error| anyhow!(error))?;
+    validate_governance_subject_binding(subject_type, payload, did_document_stable_hash, &subject)
+        .map_err(|error| anyhow!(error))?;
+    let indexer = fetch_trust_indexer_status(state)
+        .await
+        .map_err(|error| anyhow!(error))?;
+    let facts = json!({
+        "didDocumentStableHash": did_document_stable_hash,
+        "governance": governance,
+        "subject": subject,
+        "indexer": indexer,
+    });
+    Ok(format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), &facts)?
+    ))
+}
+
+async fn issue_root_authorization_credential(
     state: &AppState,
     subject_type: GovernanceSubjectType,
     payload: &InfrastructureAuthorizationVcIssuePayload,
     did_document_stable_hash: &str,
 ) -> Result<OanInfrastructureAuthorizationCredential> {
-    let issuance_date = Utc::now();
-    let credential_id = format!(
-        "urn:oan:root-authorization:{}:{}",
-        subject_type.label(),
-        did_to_file_name(&payload.subject_did).trim_end_matches(".json")
+    let request_digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), payload)?
     );
+    let operation = match payload.issuance.operation {
+        CredentialIssueOperation::InitialIssue => "initial_issue",
+        CredentialIssueOperation::Reissue => "reissue",
+    };
+    let scope = format!(
+        "{}|{}|{}|{}|{}",
+        state.root_did,
+        payload.subject_did,
+        payload.role,
+        operation,
+        payload.issuance.idempotency_key
+    );
+    {
+        let _guard = ROOT_CREDENTIAL_ISSUANCE_LOCK.lock().await;
+        let authorization_state = current_authorization_state(state);
+        if let Some(issuance) = authorization_state
+            .credential_issuance
+            .get(&payload.subject_did)
+        {
+            if let Some(result) = issuance.ledger.idempotency.get(&scope) {
+                if result.request_digest != request_digest {
+                    return Err(anyhow!("credential_issue_idempotency_conflict"));
+                }
+                let stored = issuance
+                    .responses
+                    .get(&scope)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("credential_issue_result_missing"))?;
+                let credential: OanInfrastructureAuthorizationCredential =
+                    serde_json::from_value(stored).map_err(anyhow::Error::from)?;
+                state.data.write(
+                    root_authorization_vc_path(&payload.subject_did),
+                    &credential,
+                )?;
+                return Ok(credential);
+            }
+        }
+    }
+    let issuance_fact_digest = root_credential_issuance_fact_digest(
+        state,
+        subject_type,
+        payload,
+        did_document_stable_hash,
+    )
+    .await?;
+    let (intent_id, credential_id, status_id, issued_at) = {
+        let _guard = ROOT_CREDENTIAL_ISSUANCE_LOCK.lock().await;
+        let mut authorization_state = current_authorization_state(state);
+        let issuance = root_issuance_state(state, &mut authorization_state, &payload.subject_did)?;
+        if let Some(result) = issuance.ledger.idempotency.get(&scope) {
+            if result.request_digest != request_digest {
+                return Err(anyhow!("credential_issue_idempotency_conflict"));
+            }
+            let stored = issuance
+                .responses
+                .get(&scope)
+                .cloned()
+                .ok_or_else(|| anyhow!("credential_issue_result_missing"))?;
+            let credential: OanInfrastructureAuthorizationCredential =
+                serde_json::from_value(stored).map_err(anyhow::Error::from)?;
+            state.data.write(
+                root_authorization_vc_path(&payload.subject_did),
+                &credential,
+            )?;
+            return Ok(credential);
+        }
+        if let Some(intent) = issuance.ledger.intents.values().find(|intent| {
+            intent.status == CredentialIssuanceIntentStatus::Preparing
+                && intent.idempotency_scope == scope
+        }) {
+            if intent.request_digest != request_digest {
+                return Err(anyhow!("credential_issue_idempotency_conflict"));
+            }
+            (
+                intent.intent_id.clone(),
+                intent.credential_id.clone(),
+                intent.status_id.clone(),
+                intent.created_at,
+            )
+        } else {
+            if issuance
+                .ledger
+                .intents
+                .values()
+                .any(|intent| intent.status == CredentialIssuanceIntentStatus::Preparing)
+            {
+                return Err(anyhow!("credential_issue_in_progress"));
+            }
+            issuance
+                .ledger
+                .validate_operation(&payload.issuance)
+                .map_err(|error| anyhow!(error))?;
+            let intent_id = request_id("root-credential-issue-intent");
+            let credential_id = format!("urn:uuid:{}", random_uuid_v4());
+            let status_id = random_opaque_status_id();
+            let issued_at = Utc::now();
+            let generation = issuance.ledger.generation + 1;
+            issuance.ledger.intents.insert(
+                intent_id.clone(),
+                CredentialIssuanceIntent {
+                    intent_id: intent_id.clone(),
+                    operation: payload.issuance.operation,
+                    idempotency_scope: scope.clone(),
+                    request_digest: request_digest.clone(),
+                    fact_digest: issuance_fact_digest.clone(),
+                    generation,
+                    credential_id: credential_id.clone(),
+                    status_id: status_id.clone(),
+                    status: CredentialIssuanceIntentStatus::Preparing,
+                    created_at: issued_at,
+                    completed_at: None,
+                },
+            );
+            persist_authorization_state(state, authorization_state)?;
+            (intent_id, credential_id, status_id, issued_at)
+        }
+    };
+
+    let credential = build_infrastructure_authorization_credential(
+        state,
+        subject_type,
+        payload,
+        did_document_stable_hash,
+        credential_id,
+        status_id,
+        issued_at,
+    )
+    .await?;
+    let credential_value = serde_json::to_value(&credential)?;
+    let credential_digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), &credential_value)?
+    );
+    let response_digest = credential_digest.clone();
+    let current_fact_digest = root_credential_issuance_fact_digest(
+        state,
+        subject_type,
+        payload,
+        did_document_stable_hash,
+    )
+    .await;
+    {
+        let _guard = ROOT_CREDENTIAL_ISSUANCE_LOCK.lock().await;
+        let mut authorization_state = current_authorization_state(state);
+        let issuance = authorization_state
+            .credential_issuance
+            .get_mut(&payload.subject_did)
+            .ok_or_else(|| anyhow!("credential_issue_intent_missing"))?;
+        let intent = issuance
+            .ledger
+            .intents
+            .get(&intent_id)
+            .ok_or_else(|| anyhow!("credential_issue_intent_missing"))?;
+        if current_fact_digest
+            .as_ref()
+            .map(|digest| digest != &intent.fact_digest)
+            .unwrap_or(true)
+        {
+            if let Some(intent) = issuance.ledger.intents.get_mut(&intent_id) {
+                intent.status = CredentialIssuanceIntentStatus::Stale;
+            }
+            persist_authorization_state(state, authorization_state)?;
+            return Err(anyhow!(
+                "credential_issue_intent_stale:{}",
+                current_fact_digest
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "governance_facts_changed".to_owned())
+            ));
+        }
+        issuance
+            .ledger
+            .complete(&intent_id, credential_digest, response_digest, Utc::now())
+            .map_err(|error| anyhow!(error))?;
+        issuance.responses.insert(scope, credential_value);
+        persist_authorization_state(state, authorization_state)?;
+    }
+    state.data.write(
+        root_authorization_vc_path(&payload.subject_did),
+        &credential,
+    )?;
+    Ok(credential)
+}
+
+fn root_issuance_state<'a>(
+    state: &AppState,
+    authorization_state: &'a mut AuthorizationState,
+    subject_did: &str,
+) -> Result<&'a mut RootCredentialIssuanceState> {
+    if !authorization_state
+        .credential_issuance
+        .contains_key(subject_did)
+    {
+        let mut issuance = RootCredentialIssuanceState::default();
+        if let Ok(credential) = state
+            .data
+            .read::<Value>(root_authorization_vc_path(subject_did))
+        {
+            if oan_credentials::validate_current_credential_structure(&credential).is_ok() {
+                let credential_id = credential
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("current_credential_id_missing"))?
+                    .to_owned();
+                let status_url = credential
+                    .pointer("/credentialStatus/id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("current_credential_status_missing"))?;
+                let status_id = status_url
+                    .trim_end_matches('/')
+                    .split('/')
+                    .nth_back(1)
+                    .ok_or_else(|| anyhow!("current_credential_status_invalid"))?
+                    .to_owned();
+                let issued_at = credential
+                    .get("validFrom")
+                    .and_then(Value::as_str)
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| value.with_timezone(&Utc))
+                    .ok_or_else(|| anyhow!("current_credential_valid_from_invalid"))?;
+                let digest = format!(
+                    "sha256:{}",
+                    hash_json_with_suite(state.signing_key.crypto_suite(), &credential)?
+                );
+                issuance.ledger.generation = 1;
+                issuance.ledger.current_credential_id = Some(credential_id.clone());
+                issuance.ledger.credentials.insert(
+                    credential_id.clone(),
+                    CredentialGenerationRecord {
+                        generation: 1,
+                        credential_id,
+                        status_id,
+                        status: CredentialGenerationStatus::Active,
+                        reason: None,
+                        previous_credential_id: None,
+                        replacement_credential_id: None,
+                        issued_at,
+                        credential_digest: digest,
+                    },
+                );
+            }
+        }
+        authorization_state
+            .credential_issuance
+            .insert(subject_did.to_owned(), issuance);
+    }
+    authorization_state
+        .credential_issuance
+        .get_mut(subject_did)
+        .ok_or_else(|| anyhow!("credential_issue_state_missing"))
+}
+
+async fn build_infrastructure_authorization_credential(
+    state: &AppState,
+    subject_type: GovernanceSubjectType,
+    payload: &InfrastructureAuthorizationVcIssuePayload,
+    did_document_stable_hash: &str,
+    credential_id: String,
+    status_id: String,
+    issuance_date: DateTime<Utc>,
+) -> Result<OanInfrastructureAuthorizationCredential> {
     let credential_status = CredentialStatusReference {
         id: format!(
-            "{}/v1/credentials/status",
+            "{}/credentials/{}/status",
             state
                 .config
                 .server
                 .endpoint
                 .as_deref()
-                .unwrap_or("http://127.0.0.1:8000")
+                .unwrap_or("http://127.0.0.1:8000"),
+            status_id
         ),
         status_type: VC_INFRASTRUCTURE_AUTHORIZATION_STATUS.to_owned(),
         credential_id: Some(credential_id.clone()),
         subject_did: Some(payload.subject_did.clone()),
         issuer_did: Some(state.root_did.clone()),
-        status: Some("active".to_owned()),
-        updated_at: Some(issuance_date),
         extra: Default::default(),
     };
     let vc_issuer_policy = if subject_type == GovernanceSubjectType::VcIssuer {
@@ -5018,12 +5400,11 @@ async fn build_infrastructure_authorization_credential(
         governance_policy_hash,
     };
     let unsigned = OanInfrastructureAuthorizationCredential {
-        context: vec![
-            "https://www.w3.org/2018/credentials/v1".to_owned(),
-            "https://openagenet.xyz/did-oan-specs/v1".to_owned(),
-            "https://w3id.org/security/suites/ed25519-2020/v1".to_owned(),
-        ],
-        id: Some(credential_id),
+        context: OAN_VC_CONTEXTS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        id: credential_id,
         credential_type: vec![
             "VerifiableCredential".to_owned(),
             if subject_type == GovernanceSubjectType::VcIssuer {
@@ -5033,18 +5414,21 @@ async fn build_infrastructure_authorization_credential(
             },
         ],
         issuer: state.root_did.clone(),
-        issuance_date,
-        expiration_date: None,
+        valid_from: issuance_date,
+        valid_until: Some(issuance_date + chrono::Duration::days(365)),
         credential_subject: subject,
         credential_status: Some(credential_status),
-        credential_schema: (subject_type == GovernanceSubjectType::VcIssuer).then(|| {
-            CredentialSchemaReference {
-                id: VC_ISSUER_AUTHORIZATION_SCHEMA.to_owned(),
-                schema_type: "JsonSchema2020".to_owned(),
-            }
+        credential_schema: Some(CredentialSchemaReference {
+            id: if subject_type == GovernanceSubjectType::VcIssuer {
+                VC_ISSUER_AUTHORIZATION_SCHEMA.to_owned()
+            } else {
+                format!("https://www.openagenet.xyz/schemas/credentials/{VC_INFRASTRUCTURE_AUTHORIZATION}.json")
+            },
+            schema_type: "JsonSchema".to_owned(),
         }),
         proof: CredentialProof {
             proof_type: "Ed25519Signature2020".to_owned(),
+            cryptosuite: "eddsa-jcs-2022".to_owned(),
             created: issuance_date,
             proof_purpose: "assertionMethod".to_owned(),
             proof_value: "z".to_owned(),
@@ -5056,16 +5440,36 @@ async fn build_infrastructure_authorization_credential(
         .as_object_mut()
         .expect("credential serializes as object")
         .remove("proof");
-    let proof = sign_credential_data_integrity(
+    let proof = sign_eddsa_jcs_credential(
         &payload_without_proof,
         format!("{}#key-1", state.root_did),
+        issuance_date,
         &state.signing_key,
-    )
-    .await?;
+    )?;
     let credential = OanInfrastructureAuthorizationCredential { proof, ..unsigned };
     validate_infrastructure_authorization_credential(&credential)
         .map_err(|error| anyhow!("invalid infrastructure authorization credential: {error}"))?;
     Ok(credential)
+}
+
+fn random_uuid_v4() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn random_opaque_status_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|value| format!("{value:02x}")).collect()
 }
 
 async fn api_resource_detail(
