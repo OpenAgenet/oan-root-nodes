@@ -34,6 +34,7 @@ impl AdmissionCoordinator {
         for existing in sessions.values_mut() {
             if existing.grant.subject_did == session.grant.subject_did
                 && existing.grant.instance_id == session.grant.instance_id
+                && existing.grant.boot_id != session.grant.boot_id
                 && existing.status == AdmissionStatus::Active
             {
                 existing.status = AdmissionStatus::Disconnected;
