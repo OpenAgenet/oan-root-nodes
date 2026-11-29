@@ -18,8 +18,9 @@ use config::*;
 
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -79,8 +80,8 @@ use oan_service_security::{
     VerificationRelationship, VerifiedProof,
 };
 use oan_storage::{
-    did_to_file_name, DatabaseBackend, DatabaseConfig, JsonStore, PostgresJsonStore,
-    SqliteJsonStore,
+    did_to_file_name, CredentialIssuerLease, CredentialIssuerWriter, DatabaseBackend,
+    DatabaseConfig, JsonStore, PostgresJsonStore, SqliteJsonStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -179,6 +180,7 @@ struct AppState {
     discovery_worker_notify: Arc<Notify>,
     infrastructure_admission: AdmissionCoordinator,
     admission_runtime_client: Option<Arc<AdmissionRuntimeClient>>,
+    credential_issuer: Option<CredentialIssuerWriter>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -745,6 +747,13 @@ impl ApiError {
         }
     }
 
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+
     fn busy(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -907,6 +916,12 @@ async fn async_main(config: Config) -> Result<()> {
         AdmissionRuntimeClient::from_config(&config.security.infrastructure_admission)
             .map_err(|error| anyhow!(error))?
             .map(Arc::new);
+    let credential_issuer = CredentialIssuerWriter::from_environment(
+        sqlite.as_ref(),
+        postgres.as_ref(),
+        "root-authorization-vc",
+    )
+    .await?;
     let state = AppState {
         data,
         config: config.clone(),
@@ -949,6 +964,7 @@ async fn async_main(config: Config) -> Result<()> {
         discovery_worker_notify: Arc::new(Notify::new()),
         infrastructure_admission: AdmissionCoordinator::default(),
         admission_runtime_client,
+        credential_issuer,
     };
 
     bootstrap_root_bulletin_from_json(&state).await?;
@@ -960,6 +976,7 @@ async fn async_main(config: Config) -> Result<()> {
     }
     let public_routes = Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/root/did", get(root_did_document))
         .route("/bulletin", get(bulletin))
         .route("/root/status", get(api_status))
@@ -1034,6 +1051,10 @@ async fn async_main(config: Config) -> Result<()> {
     let app = Router::new()
         .merge(public_routes)
         .merge(admin_routes)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            credential_write_fence,
+        ))
         .with_state(state.clone());
 
     spawn_cdn_outbox_relay(state.clone());
@@ -1304,6 +1325,8 @@ async fn reconcile_governance_state(state: &AppState) -> Result<()> {
     if !state.config.security.trust_indexer.enabled {
         return Ok(());
     }
+    let issuer_lease = acquire_credential_issuer_lease(state).await?;
+    assert_credential_issuer_lease(state, issuer_lease.as_ref()).await?;
     let authorization_state = current_authorization_state(state);
 
     for (subject_type, dids) in [
@@ -1495,6 +1518,8 @@ async fn sync_governance_subject(
         }
     }
     if changed {
+        let issuer_lease = acquire_credential_issuer_lease(state).await?;
+        assert_credential_issuer_lease(state, issuer_lease.as_ref()).await?;
         persist_authorization_state(state, authorization_state)?;
         if subject_type == GovernanceSubjectType::Discovery
             && (state.sqlite.is_some() || state.postgres.is_some())
@@ -1607,7 +1632,15 @@ async fn refresh_root_authorization_vc(
     };
     validate_governance_subject_binding(subject_type, &payload, &stable_hash, subject)
         .map_err(|error| anyhow!("governance_subject_binding_invalid:{did}:{error}"))?;
-    issue_root_authorization_credential(state, subject_type, &payload, &stable_hash).await?;
+    let issuer_lease = acquire_credential_issuer_lease(state).await?;
+    issue_root_authorization_credential(
+        state,
+        subject_type,
+        &payload,
+        &stable_hash,
+        issuer_lease.as_ref(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -2869,6 +2902,71 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
+async fn ready(State(state): State<AppState>) -> Response {
+    let issuer_ready = match &state.credential_issuer {
+        Some(runtime) => runtime.acquire(Utc::now().timestamp_millis()).await.is_ok(),
+        None => true,
+    };
+    let status = if issuer_ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if issuer_ready { "ready" } else { "not_ready" },
+            "credentialIssuerReady": issuer_ready,
+        })),
+    )
+        .into_response()
+}
+
+async fn acquire_credential_issuer_lease(
+    state: &AppState,
+) -> Result<Option<CredentialIssuerLease>> {
+    match &state.credential_issuer {
+        Some(runtime) => runtime
+            .acquire(Utc::now().timestamp_millis())
+            .await
+            .map(Some)
+            .map_err(Into::into),
+        None => Ok(None),
+    }
+}
+
+async fn assert_credential_issuer_lease(
+    state: &AppState,
+    lease: Option<&CredentialIssuerLease>,
+) -> Result<()> {
+    match (&state.credential_issuer, lease) {
+        (Some(runtime), Some(lease)) => runtime
+            .assert_current(lease, Utc::now().timestamp_millis())
+            .await
+            .map_err(Into::into),
+        (None, None) => Ok(()),
+        _ => Err(anyhow!("credential_issuer_lease_missing")),
+    }
+}
+
+async fn credential_write_fence(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) || state.credential_issuer.is_none()
+    {
+        return next.run(request).await;
+    }
+    match acquire_credential_issuer_lease(&state).await {
+        Ok(_) => next.run(request).await,
+        Err(_) => ApiError::unavailable("credential_writer_not_ready").into_response(),
+    }
+}
+
 fn block_on_sqlite<F, T>(future: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>> + Send,
@@ -3271,6 +3369,9 @@ async fn issue_infrastructure_authorization_vc(
     State(state): State<AppState>,
     Json(request): Json<InfrastructureAuthorizationVcIssueRequest>,
 ) -> ApiResult<Value> {
+    let issuer_lease = acquire_credential_issuer_lease(&state)
+        .await
+        .map_err(|_| ApiError::unavailable("credential_issuer_not_ready"))?;
     let subject_type =
         governance_subject_type_for_role(&request.payload.role).map_err(ApiError::bad_request)?;
     let did_document_stable_hash = normalize_hash_claim(&request.payload.did_document_stable_hash)
@@ -3307,6 +3408,7 @@ async fn issue_infrastructure_authorization_vc(
         subject_type,
         &request.payload,
         &did_document_stable_hash,
+        issuer_lease.as_ref(),
     )
     .await
     .map_err(ApiError::internal)?;
@@ -5090,6 +5192,7 @@ async fn issue_root_authorization_credential(
     subject_type: GovernanceSubjectType,
     payload: &InfrastructureAuthorizationVcIssuePayload,
     did_document_stable_hash: &str,
+    issuer_lease: Option<&CredentialIssuerLease>,
 ) -> Result<OanInfrastructureAuthorizationCredential> {
     let request_digest = format!(
         "sha256:{}",
@@ -5208,6 +5311,7 @@ async fn issue_root_authorization_credential(
                     completed_at: None,
                 },
             );
+            assert_credential_issuer_lease(state, issuer_lease).await?;
             persist_authorization_state(state, authorization_state)?;
             (intent_id, credential_id, status_id, issued_at)
         }
@@ -5270,6 +5374,7 @@ async fn issue_root_authorization_credential(
             .complete(&intent_id, credential_digest, response_digest, Utc::now())
             .map_err(|error| anyhow!(error))?;
         issuance.responses.insert(scope, credential_value);
+        assert_credential_issuer_lease(state, issuer_lease).await?;
         persist_authorization_state(state, authorization_state)?;
     }
     state.data.write(
