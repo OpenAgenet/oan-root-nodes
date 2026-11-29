@@ -55,6 +55,7 @@ impl AdmissionCoordinator {
         (session.status == AdmissionStatus::Active).then(|| session.clone())
     }
 
+    #[allow(dead_code)]
     pub async fn disconnect(&self, session_id: &str) -> bool {
         let mut sessions = self.sessions.write().await;
         let Some(session) = sessions.get_mut(session_id) else {

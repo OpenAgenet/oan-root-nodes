@@ -66,6 +66,7 @@ impl AdmissionSession {
 pub(crate) enum AdmissionStatus {
     Active,
     Expired,
+    #[allow(dead_code)]
     Revoked,
     Disconnected,
 }

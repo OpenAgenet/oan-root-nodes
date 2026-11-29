@@ -32,11 +32,12 @@ use oan_core::{
     VerificationMethod,
 };
 use oan_credentials::{
-    sign_eddsa_jcs_credential, validate_infrastructure_authorization_credential,
-    CredentialGenerationRecord, CredentialGenerationStatus, CredentialIssuanceIntent,
-    CredentialIssuanceIntentStatus, CredentialIssuanceLedger, CredentialProof,
-    CredentialSchemaReference, CredentialStatusReference,
-    InfrastructureAuthorizationCredentialSubject, OanIdentity,
+    ed25519_public_key_multibase, sign_eddsa_jcs_credential,
+    validate_infrastructure_authorization_credential,
+    verify_eddsa_jcs_credential_with_did_document, CredentialGenerationRecord,
+    CredentialGenerationStatus, CredentialIssuanceIntent, CredentialIssuanceIntentStatus,
+    CredentialIssuanceLedger, CredentialProof, CredentialSchemaReference,
+    CredentialStatusReference, InfrastructureAuthorizationCredentialSubject, OanIdentity,
     OanInfrastructureAuthorizationCredential, OAN_VC_CONTEXTS, VC_INFRASTRUCTURE_AUTHORIZATION,
     VC_INFRASTRUCTURE_AUTHORIZATION_STATUS, VC_ISSUER_AUTHORIZATION,
     VC_ISSUER_AUTHORIZATION_SCHEMA,
@@ -45,8 +46,8 @@ use oan_crypto::{
     build_data_integrity_proof, canonical_json_value, hash_json_with_suite, sign_bytes_multibase,
     signing_key_from_private_key_jwk, verify_bytes_multibase, verify_did_document_proof,
     verify_did_document_proof_compatible_value_isolated,
-    verify_did_document_proof_standard_value_blocking, verify_oan_data_integrity,
-    verifying_key_from_method, SigningKey, VerifiedWireDidDocument,
+    verify_did_document_proof_standard_value_blocking, verifying_key_from_method, SigningKey,
+    VerifiedWireDidDocument,
 };
 use oan_package::{
     hash_resource_metadata_with_suite, ResourceMetadata, ResourcePackage, ResourcePackageClaims,
@@ -1670,22 +1671,10 @@ async fn root_authorization_vc_is_valid(
     } else {
         &[]
     };
-    let Some(root_method) = state
-        .data
-        .read::<DidDocument>("did-document.json")
-        .ok()
-        .and_then(|document| {
-            document
-                .verification_method
-                .into_iter()
-                .find(|method| method.id == format!("{}#key-1", state.root_did))
-        })
-    else {
+    let Ok(root_document) = state.data.read::<DidDocument>("did-document.json") else {
         return false;
     };
-    let Some(public_key_jwk) = root_method.public_key_jwk else {
-        return false;
-    };
+    let credential_value = serde_json::to_value(&credential).unwrap_or_default();
     credential.issuer == state.root_did
         && credential.credential_subject.id == did
         && credential.credential_subject.role == expected_role
@@ -1694,12 +1683,27 @@ async fn root_authorization_vc_is_valid(
         && credential.credential_subject.did_document_hash
             == normalize_chain_metadata_hash(&subject.metadata_hash)
         && validate_infrastructure_authorization_credential(&credential).is_ok()
-        && verify_oan_data_integrity(
-            serde_json::to_value(&credential).unwrap_or_default(),
-            public_key_jwk,
-        )
-        .await
-        .is_ok()
+        && verify_eddsa_jcs_credential_with_did_document(&credential_value, &root_document).is_ok()
+}
+
+fn credential_signing_method(state: &AppState) -> Result<String> {
+    let document: DidDocument = state.data.read("did-document.json")?;
+    let expected_multibase = ed25519_public_key_multibase(&state.signing_key.verifying_key())?;
+    document
+        .verification_method
+        .iter()
+        .find(|method| {
+            method.method_type == "Multikey"
+                && method.controller == state.root_did
+                && method.public_key_jwk.is_none()
+                && method.public_key_multibase.as_deref() == Some(expected_multibase.as_str())
+                && document
+                    .assertion_method
+                    .iter()
+                    .any(|method_id| method_id == &method.id)
+        })
+        .map(|method| method.id.clone())
+        .ok_or_else(|| anyhow!("root_credential_multikey_missing"))
 }
 
 async fn ensure_governance_active(
@@ -5352,6 +5356,7 @@ async fn build_infrastructure_authorization_credential(
     status_id: String,
     issuance_date: DateTime<Utc>,
 ) -> Result<OanInfrastructureAuthorizationCredential> {
+    let verification_method = credential_signing_method(state)?;
     let credential_status = CredentialStatusReference {
         id: format!(
             "{}/credentials/{}/status",
@@ -5427,12 +5432,13 @@ async fn build_infrastructure_authorization_credential(
             schema_type: "JsonSchema".to_owned(),
         }),
         proof: CredentialProof {
-            proof_type: "Ed25519Signature2020".to_owned(),
+            context: OAN_VC_CONTEXTS.map(str::to_owned).to_vec(),
+            proof_type: "DataIntegrityProof".to_owned(),
             cryptosuite: "eddsa-jcs-2022".to_owned(),
             created: issuance_date,
             proof_purpose: "assertionMethod".to_owned(),
             proof_value: "z".to_owned(),
-            verification_method: format!("{}#key-1", state.root_did),
+            verification_method: verification_method.clone(),
         },
     };
     let mut payload_without_proof = serde_json::to_value(&unsigned)?;
@@ -5442,7 +5448,7 @@ async fn build_infrastructure_authorization_credential(
         .remove("proof");
     let proof = sign_eddsa_jcs_credential(
         &payload_without_proof,
-        format!("{}#key-1", state.root_did),
+        verification_method,
         issuance_date,
         &state.signing_key,
     )?;

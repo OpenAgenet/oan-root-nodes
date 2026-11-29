@@ -16,7 +16,7 @@ pub(crate) async fn create_infrastructure_admission_challenge(
     if !request
         .supported_vp_profiles
         .iter()
-        .any(|value| value == "oan-vp-v1")
+        .any(|value| value == "oan-vp")
         || !request
             .supported_protocol_versions
             .iter()
@@ -47,11 +47,7 @@ pub(crate) async fn create_infrastructure_admission_challenge(
             message: "admission_runtime_unavailable".to_owned(),
         })?;
     let challenge_digest = sha256_json_digest(&request).map_err(ApiError::internal)?;
-    let role = match request.role {
-        InfrastructureNodeRole::Registrar => "registrar",
-        InfrastructureNodeRole::Discovery => "discovery",
-        InfrastructureNodeRole::VcIssuer => "vc-issuer",
-    };
+    let role = admission_role_label(request.role);
     let (credential_type, required_claims) = admission_credential_requirement(request.role);
     let frame_request_id = format!("admission-request-{}", request.request_id);
     let presentation_target = format!(
@@ -187,6 +183,14 @@ fn admission_credential_requirement(
     }
 }
 
+fn admission_role_label(role: InfrastructureNodeRole) -> &'static str {
+    match role {
+        InfrastructureNodeRole::Registrar => "registrar",
+        InfrastructureNodeRole::Discovery => "discovery",
+        InfrastructureNodeRole::VcIssuer => "vc_issuer",
+    }
+}
+
 fn validate_vc_issuer_verified_scope(
     claims: &serde_json::Map<String, Value>,
     authorized_credential_types: &[String],
@@ -282,7 +286,7 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
             }
         }))
         .await
-        .map_err(|error| ApiError::forbidden(error))?;
+        .map_err(ApiError::forbidden)?;
     if response.get("decision").and_then(Value::as_str) != Some("allow") {
         return Err(ApiError::forbidden(
             response
@@ -325,7 +329,7 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
             }
         }))
         .await
-        .map_err(|error| ApiError::forbidden(error))?;
+        .map_err(ApiError::forbidden)?;
     if inspected.get("decision").and_then(Value::as_str) != Some("allow") {
         return Err(ApiError::forbidden("admission_runtime_result_invalid"));
     }
@@ -341,11 +345,7 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
     {
         return Err(ApiError::forbidden("admission_role_scope_mismatch"));
     }
-    let expected_role = match pending.request.role {
-        InfrastructureNodeRole::Registrar => "registrar",
-        InfrastructureNodeRole::Discovery => "discovery",
-        InfrastructureNodeRole::VcIssuer => "vc-issuer",
-    };
+    let expected_role = admission_role_label(pending.request.role);
     if claims.get("role").and_then(Value::as_str) != Some(expected_role)
         || claims.get("endpoint").and_then(Value::as_str) != Some(pending.request.endpoint.as_str())
         || claims.get("didDocumentStableHash").and_then(Value::as_str)
