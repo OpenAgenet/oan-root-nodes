@@ -10,7 +10,8 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Executor, SqlitePool,
 };
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 
 
 const LEGACY_IMPORT_MARKER: &str = "legacy_json_imported_v1";
@@ -18,6 +19,7 @@ const LEGACY_IMPORT_MARKER: &str = "legacy_json_imported_v1";
 #[derive(Clone)]
 pub struct RootRequestNonceStore {
     pool: SqlitePool,
+    write_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -57,7 +59,10 @@ impl RootRequestNonceStore {
             .with_context(|| {
                 format!("failed to open nonce database {}", database_path.display())
             })?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            write_lock: Arc::new(Mutex::new(())),
+        };
         store.initialize().await?;
         store
             .migrate_legacy_json(legacy_path, ttl_seconds, now)
@@ -181,6 +186,7 @@ impl RootRequestNonceStore {
         now: DateTime<Utc>,
         ttl_seconds: i64,
     ) -> std::result::Result<(), SecurityError> {
+        let _write_guard = self.write_lock.lock().await;
         let request_timestamp_us = request_timestamp.timestamp_micros();
         let expires_at_us = checked_expiry_us(request_timestamp, ttl_seconds)
             .map_err(|_| SecurityError::code("invalid_nonce_store"))?;
@@ -209,6 +215,7 @@ impl RootRequestNonceStore {
     }
 
     pub async fn cleanup_expired(&self, now: DateTime<Utc>, limit: i64) -> Result<u64> {
+        let _write_guard = self.write_lock.lock().await;
         let result = sqlx::query(
             r#"
             DELETE FROM request_nonces
