@@ -55,10 +55,11 @@ use oan_package::{
     RootProof,
 };
 use oan_protocol::infrastructure_admission::{
-    InfrastructureAdmissionBinding, InfrastructureAdmissionChallengeRequest,
-    InfrastructureAdmissionGrant, InfrastructureAdmissionProof, InfrastructureNodeRole,
-    InfrastructureOperation, INFRASTRUCTURE_ADMISSION_BINDING_PROFILE,
-    INFRASTRUCTURE_ADMISSION_GRANT_PROFILE, MAX_ADMISSION_PRESENTATION_BYTES,
+    normalize_https_endpoint, InfrastructureAdmissionBinding,
+    InfrastructureAdmissionChallengeRequest, InfrastructureAdmissionGrant,
+    InfrastructureAdmissionProof, InfrastructureNodeRole, InfrastructureOperation,
+    INFRASTRUCTURE_ADMISSION_BINDING_PROFILE, INFRASTRUCTURE_ADMISSION_GRANT_PROFILE,
+    MAX_ADMISSION_PRESENTATION_BYTES,
 };
 use oan_protocol::{
     validate_resource_routing_code, CredentialIssueControl, CredentialIssueOperation,
@@ -181,6 +182,7 @@ struct AppState {
     infrastructure_admission: AdmissionCoordinator,
     admission_runtime_client: Option<Arc<AdmissionRuntimeClient>>,
     credential_issuer: Option<CredentialIssuerWriter>,
+    discovery_delivery_endpoint_overrides: Arc<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -922,6 +924,7 @@ async fn async_main(config: Config) -> Result<()> {
         "root-authorization-vc",
     )
     .await?;
+    let discovery_delivery_endpoint_overrides = load_discovery_delivery_endpoint_overrides()?;
     let state = AppState {
         data,
         config: config.clone(),
@@ -965,6 +968,7 @@ async fn async_main(config: Config) -> Result<()> {
         infrastructure_admission: AdmissionCoordinator::default(),
         admission_runtime_client,
         credential_issuer,
+        discovery_delivery_endpoint_overrides: Arc::new(discovery_delivery_endpoint_overrides),
     };
 
     bootstrap_root_bulletin_from_json(&state).await?;
@@ -7527,12 +7531,16 @@ fn order_cdn_outbox_claims_by_publication_cursor(
     claimed
 }
 
-fn discovery_sync_url(auth: &DiscoveryAuthorizationState) -> Result<String> {
+fn discovery_sync_url(
+    discovery_did: &str,
+    auth: &DiscoveryAuthorizationState,
+    endpoint_overrides: &BTreeMap<String, String>,
+) -> Result<String> {
     let did_document = auth
         .did_document_snapshot
         .as_ref()
         .ok_or_else(|| anyhow!("discovery_did_document_missing"))?;
-    let endpoint = did_document
+    let logical_endpoint = did_document
         .service
         .iter()
         .find(|service| {
@@ -7545,7 +7553,41 @@ fn discovery_sync_url(auth: &DiscoveryAuthorizationState) -> Result<String> {
         })
         .map(|service| service.service_endpoint.trim_end_matches('/').to_owned())
         .ok_or_else(|| anyhow!("discovery_service_endpoint_missing"))?;
+    let endpoint = endpoint_overrides
+        .get(discovery_did)
+        .map(|value| value.trim_end_matches('/').to_owned())
+        .unwrap_or(logical_endpoint);
     Ok(format!("{endpoint}/discovery/resources/sync-authorized"))
+}
+
+fn load_discovery_delivery_endpoint_overrides() -> Result<BTreeMap<String, String>> {
+    let Some(value) = std::env::var_os("OAN_DISCOVERY_DELIVERY_ENDPOINT_OVERRIDES") else {
+        return Ok(BTreeMap::new());
+    };
+    let value = value
+        .into_string()
+        .map_err(|_| anyhow!("discovery_delivery_endpoint_overrides_invalid"))?;
+    parse_discovery_delivery_endpoint_overrides(&value)
+}
+
+fn parse_discovery_delivery_endpoint_overrides(value: &str) -> Result<BTreeMap<String, String>> {
+    let mut overrides = BTreeMap::new();
+    for entry in value.split(',').filter(|entry| !entry.trim().is_empty()) {
+        let (did, endpoint) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow!("discovery_delivery_endpoint_override_invalid"))?;
+        let did = did.trim();
+        let endpoint = endpoint.trim().trim_end_matches('/');
+        if !did.starts_with("did:oan:")
+            || !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+            || overrides
+                .insert(did.to_owned(), endpoint.to_owned())
+                .is_some()
+        {
+            return Err(anyhow!("discovery_delivery_endpoint_override_invalid"));
+        }
+    }
+    Ok(overrides)
 }
 
 async fn run_discovery_notify_cycle(state: &AppState) -> Result<Value> {
@@ -7652,7 +7694,11 @@ async fn run_discovery_notify_cycle(state: &AppState) -> Result<Value> {
                         "error": reason
                     }));
                 }
-                let sync_url = match discovery_sync_url(&auth) {
+                let sync_url = match discovery_sync_url(
+                    &lease.discovery_did,
+                    &auth,
+                    &state.discovery_delivery_endpoint_overrides,
+                ) {
                     Ok(url) => url,
                     Err(err) => {
                         mark_discovery_target_retry(

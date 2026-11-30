@@ -346,8 +346,13 @@ pub(crate) async fn submit_infrastructure_admission_presentation(
         return Err(ApiError::forbidden("admission_role_scope_mismatch"));
     }
     let expected_role = admission_role_label(pending.request.role);
+    let endpoint_matches = claims
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .and_then(|value| normalize_https_endpoint(value).ok())
+        == normalize_https_endpoint(&pending.request.endpoint).ok();
     if claims.get("role").and_then(Value::as_str) != Some(expected_role)
-        || claims.get("endpoint").and_then(Value::as_str) != Some(pending.request.endpoint.as_str())
+        || !endpoint_matches
         || claims.get("didDocumentStableHash").and_then(Value::as_str)
             != Some(pending.request.did_document_stable_hash.as_str())
     {
