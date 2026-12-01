@@ -107,6 +107,52 @@ pub(super) struct SecurityConfig {
     pub trust_indexer: TrustIndexerConfig,
     #[serde(default)]
     pub infrastructure_admission: InfrastructureAdmissionConfig,
+    #[serde(default)]
+    pub credential_revocation: CredentialRevocationConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CredentialRevocationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub publisher_endpoint: Option<String>,
+    #[serde(default = "default_revocation_retry_seconds")]
+    pub retry_seconds: u64,
+    #[serde(default)]
+    pub issuers: Vec<CredentialRevocationIssuerConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CredentialRevocationIssuerConfig {
+    pub issuer_did: String,
+    pub issuer_state_id: String,
+    pub authorization_version: u64,
+    pub publish_mode: String,
+    pub config_version: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for CredentialRevocationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            publisher_endpoint: None,
+            retry_seconds: default_revocation_retry_seconds(),
+            issuers: Vec::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_revocation_retry_seconds() -> u64 {
+    5
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -410,6 +456,38 @@ pub(super) fn load_config_details(
     ) {
         return Err(anyhow!("invalid security.infrastructure_admission.mode"));
     }
+    if let Some(endpoint) = config
+        .security
+        .credential_revocation
+        .publisher_endpoint
+        .as_deref()
+    {
+        oan_config::validate_http_endpoint(
+            "security.credential_revocation.publisher_endpoint",
+            endpoint,
+        )?;
+    }
+    let mut issuer_dids = std::collections::BTreeSet::new();
+    for issuer in &config.security.credential_revocation.issuers {
+        if issuer.issuer_did.trim().is_empty()
+            || issuer.authorization_version == 0
+            || issuer.config_version == 0
+            || !matches!(
+                issuer.publish_mode.as_str(),
+                "root_proxy" | "root_or_issuer" | "issuer_direct"
+            )
+            || !issuer_dids.insert(issuer.issuer_did.as_str())
+        {
+            return Err(anyhow!("invalid security.credential_revocation.issuers"));
+        }
+        let state_id = issuer
+            .issuer_state_id
+            .strip_prefix("0x")
+            .unwrap_or(&issuer.issuer_state_id);
+        if state_id.len() != 64 || !state_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(anyhow!("invalid security.credential_revocation.issuers"));
+        }
+    }
     super::validate_event_failure_mode(&config.events.failure_mode)
         .map_err(|_| anyhow!("unsupported_event_failure_mode (value hidden)"))?;
     if config.events.backend != "nats-jetstream" {
@@ -593,6 +671,22 @@ const FIELDS: &[oan_config::Field] = &[
     oan_config::Field {
         path: "security.infrastructure_admission.runtime_owner_pid",
         kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.enabled",
+        kind: oan_config::Kind::Bool,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.publisher_endpoint",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.retry_seconds",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.issuers",
+        kind: oan_config::Kind::List,
     },
     oan_config::Field {
         path: "security.workers.enabled",

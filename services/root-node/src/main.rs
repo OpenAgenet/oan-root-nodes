@@ -7,6 +7,7 @@
 
 mod admission;
 mod config;
+mod credential_revocation;
 mod runtime_config;
 use admission::{
     build_root_discovery_binding, create_infrastructure_admission_challenge,
@@ -61,6 +62,7 @@ use oan_protocol::infrastructure_admission::{
     INFRASTRUCTURE_ADMISSION_BINDING_PROFILE, INFRASTRUCTURE_ADMISSION_GRANT_PROFILE,
     MAX_ADMISSION_PRESENTATION_BYTES,
 };
+use oan_protocol::CredentialRevocationOutboxRecord;
 use oan_protocol::{
     validate_resource_routing_code, CredentialIssueControl, CredentialIssueOperation,
     HealthResponse, InfrastructureAuthorizationVcIssuePayload,
@@ -628,6 +630,10 @@ struct AuthorizationState {
     governance_projections: BTreeMap<String, GovernanceProjection>,
     #[serde(default)]
     credential_issuance: BTreeMap<String, RootCredentialIssuanceState>,
+    #[serde(default)]
+    revocation_issuers: BTreeMap<String, credential_revocation::RootRevocationIssuerConfig>,
+    #[serde(default)]
+    revocation_requests: BTreeMap<String, credential_revocation::RootRevocationRequestState>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -637,6 +643,8 @@ struct RootCredentialIssuanceState {
     ledger: CredentialIssuanceLedger,
     #[serde(default)]
     responses: BTreeMap<String, Value>,
+    #[serde(default)]
+    revocation_outbox: BTreeMap<String, CredentialRevocationOutboxRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -880,7 +888,8 @@ async fn async_main(config: Config) -> Result<()> {
     data.write("did-document.json", &did_document)?;
     let signing_key =
         signing_key_from_private_key_jwk(CryptoSuite::Ed25519Sha256, &identity.private_key_jwk)?;
-    let authorization_state = load_authorization_state(&config.paths.authorization_state_file)?;
+    let mut authorization_state = load_authorization_state(&config.paths.authorization_state_file)?;
+    credential_revocation::seed_issuer_configs(&config, &mut authorization_state)?;
     let (sqlite, postgres) = match config.paths.database_url.as_deref() {
         Some(url) if !url.is_empty() => {
             let database = DatabaseConfig::parse(url)?;
@@ -1008,6 +1017,14 @@ async fn async_main(config: Config) -> Result<()> {
                 MAX_ADMISSION_PRESENTATION_BYTES as usize + 64 * 1024,
             )),
         )
+        .route(
+            oan_protocol::PATH_ROOT_CREDENTIAL_REVOCATIONS_PUBLISH,
+            post(credential_revocation::publish_revocation),
+        )
+        .route(
+            "/root/credential-revocations/{request_id}",
+            get(credential_revocation::revocation_result),
+        )
         .route("/root/resources/{did}", get(api_resource_detail))
         .route("/root/resources/{did}/versions", get(api_resource_versions))
         .route(
@@ -1063,6 +1080,7 @@ async fn async_main(config: Config) -> Result<()> {
 
     spawn_cdn_outbox_relay(state.clone());
     spawn_request_nonce_cleanup(state.clone());
+    credential_revocation::spawn_worker(state.clone());
     if state.config.security.workers.enabled {
         spawn_root_background_workers(state.clone());
     }
@@ -2052,6 +2070,13 @@ fn mark_local_governance_inactive(
                 }
             }
         }
+    }
+    if reason == "governance_inactive:revoked" {
+        credential_revocation::record_root_authorization_revocation(
+            state,
+            &mut authorization_state,
+            did,
+        )?;
     }
     persist_authorization_state(state, authorization_state)?;
     eprintln!(
@@ -3513,13 +3538,14 @@ async fn revoke_node(
     headers: HeaderMap,
     State(state): State<AppState>,
     axum::extract::Path(did): axum::extract::Path<String>,
-    Json(payload): Json<Value>,
+    Json(_payload): Json<Value>,
 ) -> ApiResult<Value> {
     let _principal = require_admin(&headers, &state)?;
-    append_event(&state, BulletinEventType::NodeRevoked, &did, payload)
-        .map_err(ApiError::internal)?;
-    revoke_authorization_state(&state, &did).map_err(ApiError::internal)?;
-    Ok(Json(json!({"status": "ok"})))
+    let _ = did;
+    Err(ApiError {
+        status: StatusCode::CONFLICT,
+        message: "governance_confirmation_required".to_owned(),
+    })
 }
 
 async fn api_status(State(state): State<AppState>) -> ApiResult<Value> {
@@ -4312,24 +4338,30 @@ async fn api_credential_status_by_id(
         return Err(ApiError::not_found("credential_status_not_found"));
     }
     let authorization_state = current_authorization_state(&state);
-    for (subject_did, issuance) in authorization_state.credential_issuance {
+    for (subject_did, issuance) in &authorization_state.credential_issuance {
         if let Some(generation) = issuance
             .ledger
             .credentials
             .values()
             .find(|generation| generation.status_id == status_id)
         {
-            let updated_at = generation
-                .replacement_credential_id
-                .as_ref()
-                .and_then(|replacement_id| issuance.ledger.credentials.get(replacement_id))
-                .map(|replacement| replacement.issued_at)
-                .unwrap_or(generation.issued_at);
+            let effective_state = if generation.status == CredentialGenerationStatus::Revoked {
+                "revoked"
+            } else if state.config.security.credential_revocation.enabled {
+                authorization_credential_governance_state(
+                    &authorization_state,
+                    subject_did,
+                    state.config.security.trust_indexer.enabled,
+                )
+            } else {
+                "active"
+            };
+            let updated_at = generation.status_updated_at.unwrap_or(generation.issued_at);
             return Ok(Json(json!({
                 "issuerDid": state.root_did,
                 "credentialId": generation.credential_id,
                 "subjectDid": subject_did,
-                "state": generation.status,
+                "state": effective_state,
                 "reasonCode": generation.reason,
                 "replacementCredentialId": generation.replacement_credential_id,
                 "updatedAt": updated_at,
@@ -4338,6 +4370,51 @@ async fn api_credential_status_by_id(
         }
     }
     Err(ApiError::not_found("credential_status_not_found"))
+}
+
+fn authorization_credential_governance_state<'a>(
+    authorization_state: &'a AuthorizationState,
+    subject_did: &str,
+    require_projection: bool,
+) -> &'a str {
+    let key_suffix = format!(":{subject_did}");
+    if let Some(projection) = authorization_state
+        .governance_projections
+        .iter()
+        .find_map(|(key, projection)| key.ends_with(&key_suffix).then_some(projection))
+    {
+        return match projection.status {
+            1 => "active",
+            2 => "suspended",
+            3 => "revoked",
+            _ => "unknown",
+        };
+    }
+    if require_projection {
+        return "unknown";
+    }
+    let local = authorization_state
+        .registrars
+        .get(subject_did)
+        .map(|entry| entry.status.as_str())
+        .or_else(|| {
+            authorization_state
+                .discovery_nodes
+                .get(subject_did)
+                .map(|entry| entry.status.as_str())
+        })
+        .or_else(|| {
+            authorization_state
+                .vc_issuers
+                .get(subject_did)
+                .map(|entry| entry.status.as_str())
+        });
+    match local {
+        Some("active") => "active",
+        Some("suspended") => "suspended",
+        Some("revoked") => "revoked",
+        _ => "unknown",
+    }
 }
 
 async fn api_discovery_nodes(State(state): State<AppState>) -> ApiResult<Value> {
@@ -5441,6 +5518,7 @@ fn root_issuance_state<'a>(
                         previous_credential_id: None,
                         replacement_credential_id: None,
                         issued_at,
+                        status_updated_at: Some(issued_at),
                         credential_digest: digest,
                     },
                 );
@@ -7126,27 +7204,6 @@ fn update_discovery_authorization_state(
     persist_authorization_state(state, authorization_state)?;
     if state.sqlite.is_some() || state.postgres.is_some() {
         sync_discovery_target_state(state, did, &entry_status)?;
-    }
-    Ok(())
-}
-
-fn revoke_authorization_state(state: &AppState, did: &str) -> Result<()> {
-    let mut authorization_state = current_authorization_state(state);
-    if let Some(entry) = authorization_state.registrars.get_mut(did) {
-        entry.status = "revoked".to_owned();
-        entry.updated_at = Utc::now();
-    }
-    if let Some(entry) = authorization_state.discovery_nodes.get_mut(did) {
-        entry.status = "revoked".to_owned();
-        entry.updated_at = Utc::now();
-    }
-    if let Some(entry) = authorization_state.vc_issuers.get_mut(did) {
-        entry.status = "revoked".to_owned();
-        entry.updated_at = Utc::now();
-    }
-    persist_authorization_state(state, authorization_state)?;
-    if state.sqlite.is_some() || state.postgres.is_some() {
-        sync_discovery_target_state(state, did, "revoked")?;
     }
     Ok(())
 }

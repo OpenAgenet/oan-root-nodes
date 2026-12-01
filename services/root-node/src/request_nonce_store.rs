@@ -239,6 +239,7 @@ impl RootRequestNonceStore {
 
 impl RootRequestNonceBackend {
     pub const TRUSTED_UPSTREAM_SCOPE: &'static str = "root-trusted-upstream";
+    pub const CREDENTIAL_REVOCATION_SCOPE: &'static str = "root-credential-revocation";
 
     pub async fn claim(
         &self,
@@ -247,16 +248,28 @@ impl RootRequestNonceBackend {
         now: DateTime<Utc>,
         ttl_seconds: i64,
     ) -> std::result::Result<(), SecurityError> {
+        self.claim_scoped(
+            Self::TRUSTED_UPSTREAM_SCOPE,
+            nonce,
+            request_timestamp,
+            now,
+            ttl_seconds,
+        )
+        .await
+    }
+
+    pub async fn claim_scoped(
+        &self,
+        scope: &str,
+        nonce: &str,
+        request_timestamp: DateTime<Utc>,
+        now: DateTime<Utc>,
+        ttl_seconds: i64,
+    ) -> std::result::Result<(), SecurityError> {
         match self {
             Self::Sqlite(store) => {
                 store
-                    .claim(
-                        Self::TRUSTED_UPSTREAM_SCOPE,
-                        nonce,
-                        request_timestamp,
-                        now,
-                        ttl_seconds,
-                    )
+                    .claim(scope, nonce, request_timestamp, now, ttl_seconds)
                     .await
             }
         }
