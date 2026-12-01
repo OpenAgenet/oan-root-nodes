@@ -145,7 +145,7 @@ pub(super) async fn publish_revocation(
         ));
     }
     if let Some(projection) = governance_projection {
-        if projection.version != issuer_config.authorization_version || projection.status != 1 {
+        if projection.status != 1 {
             return Err(ApiError::bad_request(
                 "credential_revocation_issuer_authorization_mismatch",
             ));
@@ -328,9 +328,7 @@ pub(super) async fn drain_pending(state: &AppState) -> Result<()> {
             )?;
             continue;
         }
-        if governance_projection.is_some_and(|projection| {
-            projection.version != issuer_config.authorization_version || projection.status != 1
-        }) {
+        if governance_projection.is_some_and(|projection| projection.status != 1) {
             reject_proxy_request(
                 state,
                 &key,
