@@ -73,12 +73,19 @@ pub(super) fn seed_issuer_configs(
             .revocation_issuers
             .get(&configured.issuer_did)
         {
-            if existing.issuer_state_id != value.issuer_state_id
-                || existing.authorization_version != value.authorization_version
-                || existing.config_version > value.config_version
+            let same_generation = existing.authorization_version == value.authorization_version;
+            let next_generation =
+                value.authorization_version == existing.authorization_version.saturating_add(1);
+            if existing.config_version > value.config_version
                 || (existing.config_version == value.config_version
                     && (existing.publish_mode != value.publish_mode
-                        || existing.enabled != value.enabled))
+                        || existing.enabled != value.enabled
+                        || existing.issuer_state_id != value.issuer_state_id
+                        || existing.authorization_version != value.authorization_version))
+                || (existing.config_version < value.config_version
+                    && ((!same_generation && !next_generation)
+                        || (same_generation && existing.issuer_state_id != value.issuer_state_id)
+                        || (next_generation && existing.issuer_state_id == value.issuer_state_id)))
             {
                 return Err(anyhow!("credential_revocation_persisted_config_conflict"));
             }
@@ -276,6 +283,64 @@ pub(super) async fn drain_pending(state: &AppState) -> Result<()> {
         })
         .collect::<Vec<_>>();
     for (key, record) in pending {
+        let current_state = current_authorization_state(state);
+        let Some(issuer_config) = current_state
+            .revocation_issuers
+            .get(&record.request.payload.issuer_did)
+            .cloned()
+        else {
+            reject_proxy_request(state, &key, "credential_revocation_issuer_not_configured")?;
+            continue;
+        };
+        if !issuer_config.enabled {
+            reject_proxy_request(state, &key, "credential_revocation_issuer_disabled")?;
+            continue;
+        }
+        if issuer_config.issuer_state_id
+            != oan_protocol::canonical_hex_32(&record.request.payload.issuer_state_id)
+                .map_err(|error| anyhow!(error))?
+        {
+            reject_proxy_request(
+                state,
+                &key,
+                "credential_revocation_issuer_generation_changed",
+            )?;
+            continue;
+        }
+        if issuer_config.publish_mode == CredentialRevocationPublishMode::IssuerDirect {
+            reject_proxy_request(state, &key, "credential_revocation_root_proxy_disabled")?;
+            continue;
+        }
+        let governance_projection =
+            current_state
+                .governance_projections
+                .iter()
+                .find_map(|(projection_key, projection)| {
+                    projection_key
+                        .ends_with(&format!(":{}", record.request.payload.issuer_did))
+                        .then_some(projection)
+                });
+        if state.config.security.trust_indexer.enabled && governance_projection.is_none() {
+            reject_proxy_request(
+                state,
+                &key,
+                "credential_revocation_issuer_authorization_unknown",
+            )?;
+            continue;
+        }
+        if governance_projection.is_some_and(|projection| {
+            projection.version != issuer_config.authorization_version || projection.status != 1
+        }) {
+            reject_proxy_request(
+                state,
+                &key,
+                "credential_revocation_issuer_authorization_mismatch",
+            )?;
+            continue;
+        }
+        let mut effective_payload = record.request.payload.clone();
+        effective_payload.issuer_state_id = issuer_config.issuer_state_id;
+        effective_payload.publish_config_version = issuer_config.config_version;
         let mut authorization_state = current_authorization_state(state);
         if let Some(current) = authorization_state.revocation_requests.get_mut(&key) {
             current.attempts = current.attempts.saturating_add(1);
@@ -286,7 +351,7 @@ pub(super) async fn drain_pending(state: &AppState) -> Result<()> {
         let response = match state
             .client
             .post(endpoint)
-            .json(&record.request.payload)
+            .json(&effective_payload)
             .send()
             .await
         {
@@ -317,6 +382,17 @@ pub(super) async fn drain_pending(state: &AppState) -> Result<()> {
     }
     drain_root_outbox(state, endpoint).await?;
     Ok(())
+}
+
+fn reject_proxy_request(state: &AppState, key: &str, error: &str) -> Result<()> {
+    let mut authorization_state = current_authorization_state(state);
+    if let Some(current) = authorization_state.revocation_requests.get_mut(key) {
+        current.response.status = CredentialRevocationPublishResultStatus::Rejected;
+        current.response.error_code = Some(error.to_owned());
+        current.next_attempt_at = None;
+        current.updated_at = Utc::now();
+    }
+    persist_authorization_state(state, authorization_state)
 }
 
 fn update_proxy_failure(state: &AppState, key: &str, error: &str) -> Result<()> {
@@ -367,12 +443,53 @@ async fn drain_root_outbox(state: &AppState, endpoint: &str) -> Result<()> {
                 continue;
             }
         }
+        let mut authorization_state = current_authorization_state(state);
+        let root_config = authorization_state
+            .revocation_issuers
+            .get(&state.root_did)
+            .cloned();
+        let Some(item) = authorization_state
+            .credential_issuance
+            .get_mut(&subject_did)
+            .and_then(|issuance| issuance.revocation_outbox.get_mut(&outbox_key))
+        else {
+            continue;
+        };
+        let Some(root_config) = root_config.filter(|config| config.enabled) else {
+            item.status = CredentialRevocationDeliveryStatus::DeadLetter;
+            item.last_error = Some("credential_revocation_root_issuer_disabled".to_owned());
+            item.next_attempt_at = None;
+            persist_authorization_state(state, authorization_state)?;
+            continue;
+        };
+        if root_config.issuer_state_id != item.issuer_state_id {
+            item.status = CredentialRevocationDeliveryStatus::DeadLetter;
+            item.last_error = Some("credential_revocation_root_generation_changed".to_owned());
+            item.next_attempt_at = None;
+            persist_authorization_state(state, authorization_state)?;
+            continue;
+        }
+        if root_config.publish_mode == CredentialRevocationPublishMode::IssuerDirect {
+            item.status = CredentialRevocationDeliveryStatus::DeadLetter;
+            item.last_error = Some("credential_revocation_root_publish_mode_invalid".to_owned());
+            item.next_attempt_at = None;
+            persist_authorization_state(state, authorization_state)?;
+            continue;
+        }
+        item.publish_mode = root_config.publish_mode;
+        item.publish_config_version = root_config.config_version;
+        item.status = CredentialRevocationDeliveryStatus::Leased;
+        item.attempts = item.attempts.saturating_add(1);
+        item.next_attempt_at = None;
+        item.last_error = None;
+        let effective_outbox = item.clone();
+        persist_authorization_state(state, authorization_state)?;
         let payload = CredentialRevocationPublishPayload {
             issuer_did: state.root_did.clone(),
-            issuer_state_id: outbox.issuer_state_id.clone(),
-            credential_id_digest: outbox.credential_id_digest.clone(),
+            issuer_state_id: effective_outbox.issuer_state_id,
+            credential_id_digest: effective_outbox.credential_id_digest,
             idempotency_key: outbox_key.clone(),
-            publish_config_version: outbox.publish_config_version,
+            publish_config_version: effective_outbox.publish_config_version,
         };
         let published = match state.client.post(endpoint).json(&payload).send().await {
             Ok(response) if response.status().is_success() => {
@@ -392,7 +509,6 @@ async fn drain_root_outbox(state: &AppState, endpoint: &str) -> Result<()> {
         else {
             continue;
         };
-        item.attempts = item.attempts.saturating_add(1);
         match published {
             Ok(published) => {
                 item.transaction_digest = published.transaction_digest;
