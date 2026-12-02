@@ -279,7 +279,7 @@ pub(super) async fn drain_pending(state: &AppState) -> Result<()> {
                     | CredentialRevocationPublishResultStatus::Pending
             ) && record
                 .next_attempt_at
-                .map_or(true, |next_attempt_at| next_attempt_at <= Utc::now())
+                .is_none_or(|next_attempt_at| next_attempt_at <= Utc::now())
         })
         .collect::<Vec<_>>();
     for (key, record) in pending {
