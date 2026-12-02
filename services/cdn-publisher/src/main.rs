@@ -3,9 +3,13 @@
 // Initial author: JINLIANG XU
 // Email: jlxufly@gmail.com
 
+mod app;
+mod config;
+
 use anyhow::{anyhow, Result};
 use axum::{extract::State, routing::get, Json, Router};
 use chrono::Utc;
+use config::*;
 use futures::StreamExt;
 use oan_core::{CryptoSuite, ResourceType};
 use oan_credentials::OanIdentity;
@@ -26,61 +30,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     net::SocketAddr,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::{task::JoinSet, time::Duration as TokioDuration};
 use url::Url;
 
 const ROOT_BATCH_MAX_JOBS: usize = 100;
-
-#[derive(Clone, Debug, Deserialize)]
-struct Config {
-    server: ServerConfig,
-    events: EventConfig,
-    root: RootConfig,
-    cdn: CdnConfig,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct ServerConfig {
-    host: String,
-    port: u16,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct EventConfig {
-    endpoint: String,
-    stream: String,
-    subject: String,
-    durable_consumer: String,
-    #[serde(default = "default_batch_size")]
-    batch_size: usize,
-    #[serde(default = "default_fetch_timeout_ms")]
-    fetch_timeout_ms: u64,
-    #[serde(default = "default_max_in_flight")]
-    max_in_flight: usize,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct RootConfig {
-    endpoint: String,
-    identity_file: PathBuf,
-    #[serde(default)]
-    admin_token: Option<String>,
-    #[serde(default = "default_package_batch_path")]
-    package_batch_path: String,
-    #[serde(default = "default_mark_published_path")]
-    mark_published_path: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct CdnConfig {
-    endpoint: String,
-    publish_batch_path: String,
-    #[serde(default = "default_http_timeout_seconds")]
-    http_timeout_seconds: u64,
-}
 
 #[derive(Clone)]
 struct AppState {
@@ -209,22 +164,6 @@ struct RootBatchPackageItem {
     package: ResourcePackage,
 }
 
-fn default_batch_size() -> usize {
-    200
-}
-
-fn default_fetch_timeout_ms() -> u64 {
-    1_000
-}
-
-fn default_max_in_flight() -> usize {
-    200
-}
-
-fn default_http_timeout_seconds() -> u64 {
-    30
-}
-
 fn pipeline_chunk_size(batch_size: usize, max_in_flight: usize, prepared_len: usize) -> usize {
     let upper = prepared_len.max(1);
     let configured = batch_size.min(max_in_flight.max(1)).max(1);
@@ -277,14 +216,6 @@ fn should_force_flush_at_cycle_tail(
     buffered_count > 0 && cycle_fetched > 0 && cycle_fetched < fetch_limit.max(1)
 }
 
-fn default_mark_published_path() -> String {
-    "/root/internal/cdn-publication-jobs/mark-published".to_owned()
-}
-
-fn default_package_batch_path() -> String {
-    "/root/internal/cdn-publication-jobs/packages".to_owned()
-}
-
 fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -335,31 +266,11 @@ async fn async_main() -> Result<()> {
     });
 
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/status", get(status))
-        .with_state(state);
+    let app = app::build_router(state);
     println!("cdn-publisher listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-fn load_config(path: impl AsRef<Path>) -> Result<Config> {
-    let path = path.as_ref();
-    let value = std::fs::read_to_string(path)?;
-    let mut config: Config = toml::from_str(&value)?;
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    config.root.identity_file = resolve_relative(base, &config.root.identity_file);
-    Ok(config)
-}
-
-fn resolve_relative(base: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {

@@ -3,16 +3,19 @@
 // Initial author: JINLIANG XU
 // Email: jlxufly@gmail.com
 
+mod app;
+mod error;
+
 use anyhow::Result;
 use axum::{
     extract::DefaultBodyLimit,
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use chrono::Utc;
+use error::{ApiError, ApiResult};
 use futures::TryStreamExt;
 use oan_core::DidDocument;
 use oan_package::ResourcePackage;
@@ -29,7 +32,7 @@ use oan_storage::{
     did_to_file_name, DatabaseBackend, DatabaseConfig, JsonStore, PostgresJsonStore,
     SqliteJsonStore,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Postgres, QueryBuilder, Row, Sqlite};
 use std::{
@@ -211,54 +214,6 @@ struct AppState {
     postgres: Option<PostgresJsonStore>,
 }
 
-#[derive(Debug, Serialize)]
-struct ErrorBody {
-    error: String,
-}
-
-#[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    message: String,
-}
-
-impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
-    }
-
-    fn internal(error: anyhow::Error) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: error.to_string(),
-        }
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorBody {
-                error: self.message,
-            }),
-        )
-            .into_response()
-    }
-}
-
-type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let config_path = env::args()
@@ -289,41 +244,7 @@ async fn main() -> Result<()> {
         sqlite,
         postgres,
     };
-    let public_routes = Router::new()
-        .route("/health", get(health))
-        .route("/cdn/resources/{did}", get(get_resource_package))
-        .route(
-            "/cdn/resources/batch-get",
-            post(api_get_resource_packages_batch),
-        )
-        .route("/cdn/resources/index", get(api_resource_index))
-        .route("/cdn/documents/{did}", get(get_document))
-        .route("/cdn/metadata/{did}", get(get_metadata))
-        .route("/cdn/status", get(api_status))
-        .route("/cdn/catalog/resources", get(api_resources_catalog))
-        .route(
-            "/cdn/catalog/resources/{did}",
-            get(api_resource_catalog_detail),
-        )
-        .route("/cdn/catalog/documents/{did}", get(api_document_detail))
-        .route("/cdn/catalog/metadata/{did}", get(api_metadata_detail))
-        .route(
-            "/cdn/catalog/resources/stats",
-            get(api_resource_catalog_stats),
-        )
-        .route("/cdn/catalog/publish/history", get(api_publish_history))
-        .layer(build_cors_layer(&config.cors)?);
-
-    let admin_routes = Router::new()
-        .route("/cdn/resources", post(publish_resource))
-        .route("/cdn/resources/batch", post(publish_resources_batch))
-        .route("/cdn/purge", post(api_purge));
-
-    let app = Router::new()
-        .merge(public_routes)
-        .merge(admin_routes)
-        .layer(DefaultBodyLimit::max(MAX_BATCH_PUBLISH_BODY_BYTES))
-        .with_state(state.clone());
+    let app = app::build_router(&state)?;
 
     if (state.sqlite.is_some() || state.postgres.is_some()) && state.config.debug.export_snapshots {
         tokio::spawn(async move {

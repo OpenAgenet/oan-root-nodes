@@ -6,8 +6,10 @@
 // Email: jlxufly@gmail.com
 
 mod admission;
+mod app;
 mod config;
 mod credential_revocation;
+mod error;
 mod runtime_config;
 use admission::{
     build_root_discovery_binding, create_infrastructure_admission_challenge,
@@ -16,6 +18,7 @@ use admission::{
     AdmissionRuntimeClient, AdmissionSession,
 };
 use config::*;
+use error::{ApiError, ApiResult};
 
 use anyhow::{anyhow, Result};
 use axum::{
@@ -710,82 +713,6 @@ struct AdmissionRuntimeState {
     updated_at: Option<chrono::DateTime<Utc>>,
 }
 
-#[derive(Debug, Serialize)]
-struct ErrorBody {
-    error: String,
-}
-
-#[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    message: String,
-}
-
-impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    fn internal(error: impl Into<anyhow::Error>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: error.into().to_string(),
-        }
-    }
-
-    fn forbidden(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            message: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
-    }
-
-    fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            message: message.into(),
-        }
-    }
-
-    fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: message.into(),
-        }
-    }
-
-    fn busy(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: message.into(),
-        }
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorBody {
-                error: self.message,
-            }),
-        )
-            .into_response()
-    }
-}
-
-type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
-
 #[derive(Clone, Debug, Deserialize)]
 struct CdnPublicationJobRef {
     #[serde(rename = "jobKey")]
@@ -987,96 +914,7 @@ async fn async_main(config: Config) -> Result<()> {
     if state.config.security.trust_indexer.enabled {
         reconcile_governance_state(&state).await?;
     }
-    let public_routes = Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route("/root/did", get(root_did_document))
-        .route("/bulletin", get(bulletin))
-        .route("/root/status", get(api_status))
-        .route("/v1/credentials/status", get(api_credential_status))
-        .route(
-            "/credentials/{status_id}/status",
-            get(api_credential_status_by_id),
-        )
-        .route("/root/registrars", get(api_registrars))
-        .route("/root/registrars/{did}", get(api_registrar_detail))
-        .route("/root/discovery-nodes", get(api_discovery_nodes))
-        .route("/root/discovery-nodes/{did}", get(api_discovery_detail))
-        .route("/root/identity-directory", get(api_identity_directory))
-        .route(
-            "/root/infrastructure/authorization-vcs/issue",
-            post(issue_infrastructure_authorization_vc),
-        )
-        .route(
-            "/root/infrastructure/admission/challenges",
-            post(create_infrastructure_admission_challenge),
-        )
-        .route(
-            "/root/infrastructure/admission/presentations",
-            post(submit_infrastructure_admission_presentation).layer(DefaultBodyLimit::max(
-                MAX_ADMISSION_PRESENTATION_BYTES as usize + 64 * 1024,
-            )),
-        )
-        .route(
-            oan_protocol::PATH_ROOT_CREDENTIAL_REVOCATIONS_PUBLISH,
-            post(credential_revocation::publish_revocation),
-        )
-        .route(
-            "/root/credential-revocations/{request_id}",
-            get(credential_revocation::revocation_result),
-        )
-        .route("/root/resources/{did}", get(api_resource_detail))
-        .route("/root/resources/{did}/versions", get(api_resource_versions))
-        .route(
-            "/root/resources/{did}/versions/{version}",
-            get(api_resource_version_detail),
-        )
-        .route(
-            "/root/internal/cdn-publication-jobs/mark-published",
-            post(api_mark_cdn_publication_jobs_published),
-        )
-        .route(
-            "/root/internal/cdn-publication-jobs/packages",
-            post(api_cdn_publication_jobs_packages),
-        )
-        .route("/root/queues/cdn-publish", get(api_cdn_publish_queue))
-        .route(
-            "/root/queues/discovery-notify",
-            get(api_discovery_notify_queue),
-        )
-        .route("/root/capability-tree", get(api_capability_tree))
-        .route(
-            "/root/capability-tree/validate-tags",
-            post(api_validate_tags),
-        )
-        .route("/root/bulletin/events", get(api_bulletin_events))
-        .route(
-            "/root/bulletin/events/{sequence}",
-            get(api_bulletin_event_detail),
-        )
-        .layer(build_cors_layer(&config.cors)?);
-
-    let admin_routes = Router::new()
-        .route("/root/registrars/authorize", post(authorize_registrar))
-        .route("/root/discovery-nodes/authorize", post(authorize_discovery))
-        .route(
-            "/root/discovery-nodes/{did}/domains",
-            post(update_discovery_domains),
-        )
-        .route("/root/nodes/{did}/revoke", post(revoke_node))
-        .route(
-            "/root/resources/verify-and-publish",
-            post(verify_resource_and_publish_raw),
-        );
-
-    let app = Router::new()
-        .merge(public_routes)
-        .merge(admin_routes)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            credential_write_fence,
-        ))
-        .with_state(state.clone());
+    let app = app::build_router(&state)?;
 
     spawn_cdn_outbox_relay(state.clone());
     spawn_request_nonce_cleanup(state.clone());
