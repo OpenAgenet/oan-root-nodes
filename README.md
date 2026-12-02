@@ -57,6 +57,27 @@ Key public or service-facing routes include:
 For public browser workflows, selected Root/CDN status and resource routes are
 exposed through the official website gateway at `https://www.openagenet.xyz`.
 
+## Internal Module Map
+
+The executable entry points retain CLI parsing, runtime construction, service
+assembly, listener startup, and shutdown control. Business capabilities remain
+private to each binary and are grouped as follows:
+
+- `services/root-node/src`: `bootstrap` and `app` assemble the service;
+  `identity`, `credential_revocation`, `resources`, and `publication` own the
+  corresponding capability boundaries; `status`, `security`, configuration,
+  and nonce storage remain supporting modules.
+- `services/cdn-node/src`: `app` assembles routes and state; `query`,
+  `publication`, and `purge` own the read, write, and retention paths;
+  `status` and `security` retain their existing operational boundaries.
+- `services/cdn-publisher/src`: `app` performs process assembly; `pipeline`
+  owns fetch, publish, callback, retry, and acknowledgement processing; `status`
+  exposes the existing worker state.
+
+The private `tests` modules preserve the original in-process test inventory.
+This layout does not create a library API or move service behavior between
+repositories.
+
 ## Local Checks
 
 ```powershell
