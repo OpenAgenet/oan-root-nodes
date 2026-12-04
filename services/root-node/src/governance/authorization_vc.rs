@@ -178,12 +178,20 @@ pub(crate) async fn root_authorization_vc_is_valid(
         && credential.credential_subject.did_document_hash
             == normalize_chain_metadata_hash(&subject.metadata_hash)
         && validate_infrastructure_authorization_credential(&credential).is_ok()
-        && verify_eddsa_jcs_credential_with_did_document(&credential_value, &root_document).is_ok()
+        && verify_credential_data_integrity_with_did_document(&credential_value, &root_document)
+            .is_ok()
 }
 
 pub(crate) fn credential_signing_method(state: &AppState) -> Result<String> {
     let document: DidDocument = state.data.read("did-document.json")?;
-    let expected_multibase = ed25519_public_key_multibase(&state.signing_key.verifying_key())?;
+    let expected_multibase = match &state.credential_signing_key {
+        CredentialSigningKey::Ed25519 => {
+            ed25519_public_key_multibase(&state.signing_key.verifying_key())?
+        }
+        CredentialSigningKey::MlDsa44(key) => {
+            key.public_key_multibase().map_err(|error| anyhow!(error))?
+        }
+    };
     document
         .verification_method
         .iter()
@@ -1112,6 +1120,10 @@ pub(crate) async fn build_infrastructure_authorization_credential(
             .map(|policy| policy.credential_status_endpoint.clone()),
         governance_policy_hash,
     };
+    let cryptosuite = match &state.credential_signing_key {
+        CredentialSigningKey::Ed25519 => "eddsa-jcs-2022",
+        CredentialSigningKey::MlDsa44(_) => "mldsa44-jcs-2024",
+    };
     let unsigned = OanInfrastructureAuthorizationCredential {
         context: OAN_VC_CONTEXTS
             .iter()
@@ -1142,7 +1154,7 @@ pub(crate) async fn build_infrastructure_authorization_credential(
         proof: CredentialProof {
             context: OAN_VC_CONTEXTS.map(str::to_owned).to_vec(),
             proof_type: "DataIntegrityProof".to_owned(),
-            cryptosuite: "eddsa-jcs-2022".to_owned(),
+            cryptosuite: cryptosuite.to_owned(),
             created: issuance_date,
             proof_purpose: "assertionMethod".to_owned(),
             proof_value: "z".to_owned(),
@@ -1154,12 +1166,18 @@ pub(crate) async fn build_infrastructure_authorization_credential(
         .as_object_mut()
         .expect("credential serializes as object")
         .remove("proof");
-    let proof = sign_eddsa_jcs_credential(
-        &payload_without_proof,
-        verification_method,
-        issuance_date,
-        &state.signing_key,
-    )?;
+    let proof =
+        match &state.credential_signing_key {
+            CredentialSigningKey::Ed25519 => sign_eddsa_jcs_credential(
+                &payload_without_proof,
+                verification_method,
+                issuance_date,
+                &state.signing_key,
+            )?,
+            CredentialSigningKey::MlDsa44(key) => serde_json::from_value(
+                sign_mldsa44_jcs_credential(&payload_without_proof, issuance_date, key)?,
+            )?,
+        };
     let credential = OanInfrastructureAuthorizationCredential { proof, ..unsigned };
     validate_infrastructure_authorization_credential(&credential)
         .map_err(|error| anyhow!("invalid infrastructure authorization credential: {error}"))?;

@@ -109,6 +109,30 @@ pub(super) struct SecurityConfig {
     pub infrastructure_admission: InfrastructureAdmissionConfig,
     #[serde(default)]
     pub credential_revocation: CredentialRevocationConfig,
+    #[serde(default)]
+    pub credential_issuance: CredentialIssuanceConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CredentialIssuanceConfig {
+    #[serde(default = "default_credential_issuance_cryptosuite")]
+    pub cryptosuite: String,
+    #[serde(default)]
+    pub signing_key_file: Option<PathBuf>,
+}
+
+impl Default for CredentialIssuanceConfig {
+    fn default() -> Self {
+        Self {
+            cryptosuite: default_credential_issuance_cryptosuite(),
+            signing_key_file: None,
+        }
+    }
+}
+
+fn default_credential_issuance_cryptosuite() -> String {
+    "eddsa-jcs-2022".to_owned()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -527,6 +551,14 @@ pub(super) fn load_config_details(
         resolve_relative(base, &config.paths.controller_authorization_nonce_file);
     config.security.admin.nonce_store_file =
         resolve_relative(base, &config.security.admin.nonce_store_file);
+    if let Some(path) = config
+        .security
+        .credential_issuance
+        .signing_key_file
+        .as_mut()
+    {
+        *path = resolve_relative(base, path);
+    }
     if !config.paths.capability_tree_file.as_os_str().is_empty() {
         config.paths.capability_tree_file =
             resolve_relative(base, &config.paths.capability_tree_file);
@@ -687,6 +719,14 @@ const FIELDS: &[oan_config::Field] = &[
     oan_config::Field {
         path: "security.credential_revocation.issuers",
         kind: oan_config::Kind::List,
+    },
+    oan_config::Field {
+        path: "security.credential_issuance.cryptosuite",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.credential_issuance.signing_key_file",
+        kind: oan_config::Kind::String,
     },
     oan_config::Field {
         path: "security.workers.enabled",

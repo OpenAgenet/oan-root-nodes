@@ -27,6 +27,9 @@ poll_interval_ms = 3000
 enabled = false
 retry_seconds = 5
 
+[security.credential_issuance]
+cryptosuite = "eddsa-jcs-2022"
+
 [events]
 enabled = true
 backend = "nats-jetstream"

@@ -339,6 +339,7 @@ fn app_state(dir: &std::path::Path) -> AppState {
             suite: CryptoSuite::Ed25519Sha256,
             key: root_key,
         },
+        credential_signing_key: CredentialSigningKey::Ed25519,
         tag_tree: Arc::new(default_tag_tree()),
         sqlite: None,
         postgres: None,
@@ -1478,6 +1479,10 @@ fn set_previous_version_for_test(
         .unwrap()
         .previous_version = Some(previous_version.to_owned());
 }
+
+
+
+
 
 
 

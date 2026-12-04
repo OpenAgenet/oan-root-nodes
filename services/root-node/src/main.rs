@@ -43,6 +43,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use oan_bulletin::{Bulletin, BulletinEvent, BulletinEventCore, BulletinEventType};
@@ -51,9 +52,9 @@ use oan_core::{
     VerificationMethod,
 };
 use oan_credentials::{
-    ed25519_public_key_multibase, sign_eddsa_jcs_credential,
+    ed25519_public_key_multibase, sign_eddsa_jcs_credential, sign_mldsa44_jcs_credential,
     validate_infrastructure_authorization_credential,
-    verify_eddsa_jcs_credential_with_did_document, CredentialGenerationRecord,
+    verify_credential_data_integrity_with_did_document, CredentialGenerationRecord,
     CredentialGenerationStatus, CredentialIssuanceIntent, CredentialIssuanceIntentStatus,
     CredentialIssuanceLedger, CredentialProof, CredentialSchemaReference,
     CredentialStatusReference, InfrastructureAuthorizationCredentialSubject, OanIdentity,
@@ -62,8 +63,9 @@ use oan_credentials::{
     VC_ISSUER_AUTHORIZATION_SCHEMA,
 };
 use oan_crypto::{
-    build_data_integrity_proof, canonical_json_value, hash_json_with_suite, sign_bytes_multibase,
-    signing_key_from_private_key_jwk, verify_bytes_multibase, verify_did_document_proof,
+    build_data_integrity_proof, canonical_json_value, hash_json_with_suite,
+    mldsa44::MlDsa44KeyPair, sign_bytes_multibase, signing_key_from_private_key_jwk,
+    verify_bytes_multibase, verify_did_document_proof,
     verify_did_document_proof_compatible_value_isolated,
     verify_did_document_proof_standard_value_blocking, verifying_key_from_method, SigningKey,
     VerifiedWireDidDocument,
@@ -183,6 +185,7 @@ struct AppState {
     config: Config,
     root_did: String,
     signing_key: SigningKey,
+    credential_signing_key: CredentialSigningKey,
     tag_tree: Arc<CapabilityTagTree>,
     sqlite: Option<SqliteJsonStore>,
     postgres: Option<PostgresJsonStore>,
@@ -203,6 +206,23 @@ struct AppState {
     admission_runtime_client: Option<Arc<AdmissionRuntimeClient>>,
     credential_issuer: Option<CredentialIssuerWriter>,
     discovery_delivery_endpoint_overrides: Arc<BTreeMap<String, String>>,
+}
+
+#[derive(Clone)]
+enum CredentialSigningKey {
+    Ed25519,
+    MlDsa44(Arc<MlDsa44KeyPair>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MlDsa44CredentialSigningKeyFile {
+    algorithm: String,
+    #[serde(rename = "verificationMethodId")]
+    verification_method_id: String,
+    seed: String,
+    #[serde(rename = "publicKeyMultibase")]
+    public_key_multibase: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -830,6 +850,7 @@ async fn async_main(config: Config) -> Result<()> {
     data.write("did-document.json", &did_document)?;
     let signing_key =
         signing_key_from_private_key_jwk(CryptoSuite::Ed25519Sha256, &identity.private_key_jwk)?;
+    let credential_signing_key = load_credential_signing_key(&config, &did_document)?;
     let mut authorization_state = load_authorization_state(&config.paths.authorization_state_file)?;
     credential_revocation::seed_issuer_configs(&config, &mut authorization_state)?;
     let (sqlite, postgres) = match config.paths.database_url.as_deref() {
@@ -881,6 +902,7 @@ async fn async_main(config: Config) -> Result<()> {
         config: config.clone(),
         root_did: identity.did,
         signing_key,
+        credential_signing_key,
         tag_tree: Arc::new(
             oan_core::CapabilityTagTree::load_from_path(&config.paths.capability_tree_file)
                 .unwrap_or_else(|_| default_tag_tree()),
@@ -946,6 +968,62 @@ async fn async_main(config: Config) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn load_credential_signing_key(
+    config: &Config,
+    did_document: &DidDocument,
+) -> Result<CredentialSigningKey> {
+    match config.security.credential_issuance.cryptosuite.as_str() {
+        "eddsa-jcs-2022" => Ok(CredentialSigningKey::Ed25519),
+        "mldsa44-jcs-2024" => {
+            let path = config
+                .security
+                .credential_issuance
+                .signing_key_file
+                .as_ref()
+                .ok_or_else(|| anyhow!("credential signing key file is required"))?;
+            let key_file: MlDsa44CredentialSigningKeyFile =
+                serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            if key_file.algorithm != "ML-DSA-44" {
+                return Err(anyhow!("invalid ML-DSA-44 credential signing key"));
+            }
+            let seed = URL_SAFE_NO_PAD
+                .decode(key_file.seed)
+                .map_err(|_| anyhow!("invalid ML-DSA-44 credential signing seed"))?;
+            let seed: [u8; 32] = seed
+                .try_into()
+                .map_err(|_| anyhow!("invalid ML-DSA-44 credential signing seed length"))?;
+            let probe = MlDsa44KeyPair::from_seed("", seed);
+            let public_key_multibase = probe
+                .public_key_multibase()
+                .map_err(|error| anyhow!(error))?;
+            if key_file.public_key_multibase != public_key_multibase {
+                return Err(anyhow!("root ML-DSA-44 public key mismatch"));
+            }
+            let method = did_document
+                .verification_method
+                .iter()
+                .find(|method| {
+                    method.method_type == "Multikey"
+                        && method.controller == did_document.id
+                        && method.public_key_multibase.as_deref()
+                            == Some(public_key_multibase.as_str())
+                        && did_document
+                            .assertion_method
+                            .iter()
+                            .any(|id| id == &method.id)
+                })
+                .ok_or_else(|| anyhow!("root ML-DSA-44 assertion method missing"))?;
+            if key_file.verification_method_id != method.id {
+                return Err(anyhow!("root ML-DSA-44 verification method mismatch"));
+            }
+            Ok(CredentialSigningKey::MlDsa44(Arc::new(
+                MlDsa44KeyPair::from_seed(method.id.clone(), seed),
+            )))
+        }
+        _ => Err(anyhow!("unsupported credential issuance cryptosuite")),
+    }
 }
 
 fn build_cors_layer(config: &CorsConfig) -> Result<CorsLayer> {
