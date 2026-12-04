@@ -24,8 +24,6 @@ pub(crate) async fn create_infrastructure_admission_challenge(
     {
         return Err(ApiError::bad_request("admission_protocol_unsupported"));
     }
-    let vp_cryptosuite = select_admission_cryptosuite(&request.supported_cryptosuites)
-        .ok_or_else(|| ApiError::bad_request("admission_protocol_unsupported"))?;
     if let Some(existing) = state
         .infrastructure_admission
         .pending_for_idempotency(&request.subject_did, &request.idempotency_key)
@@ -46,6 +44,20 @@ pub(crate) async fn create_infrastructure_admission_challenge(
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "admission_runtime_unavailable".to_owned(),
         })?;
+    let runtime_capabilities = runtime
+        .capabilities(&format!("admission-capabilities-{}", request.request_id))
+        .await
+        .map_err(|error| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: error,
+        })?;
+    let vp_cryptosuite = select_admission_cryptosuite(
+        &request.supported_cryptosuites,
+        &runtime_capabilities.cryptosuites,
+    )
+    .ok_or_else(|| ApiError::bad_request("admission_protocol_unsupported"))?;
+    let credential_cryptosuites =
+        select_admission_credential_cryptosuites(&runtime_capabilities.cryptosuites);
     let challenge_digest = sha256_json_digest(&request).map_err(ApiError::internal)?;
     let role = admission_role_label(request.role);
     let (credential_type, required_claims) = admission_credential_requirement(request.role);
@@ -67,6 +79,7 @@ pub(crate) async fn create_infrastructure_admission_challenge(
         &challenge_digest,
         role,
         &vp_cryptosuite,
+        &credential_cryptosuites,
     );
     let response = runtime
         .call(json!({
@@ -91,7 +104,8 @@ pub(crate) async fn create_infrastructure_admission_challenge(
                 "requestBinding": request_binding,
                 "lifetimeMs": 60_000,
                 "idempotencyKey": request.idempotency_key,
-                "policyVersion": "infrastructure-v1"
+                "policyVersion": "infrastructure-v1",
+                "cryptosuite": vp_cryptosuite
             }
         }))
         .await
@@ -132,6 +146,7 @@ fn admission_request_binding(
     challenge_digest: &str,
     role: &str,
     vp_cryptosuite: &str,
+    credential_cryptosuites: &[String],
 ) -> Value {
     json!({
         "httpMethod": "POST",
@@ -147,18 +162,40 @@ fn admission_request_binding(
             "role": role,
             "challengeRequestDigest": challenge_digest,
             "vpCryptosuite": vp_cryptosuite,
-            "credentialCryptosuites": [vp_cryptosuite],
+            "credentialCryptosuites": credential_cryptosuites,
             "maxPresentationBytes": 16 * 1024 * 1024,
             "maxCredentials": 64
         }
     })
 }
 
-fn select_admission_cryptosuite(supported: &[String]) -> Option<String> {
-    supported
-        .iter()
-        .find(|value| matches!(value.as_str(), "eddsa-jcs-2022" | "oan-sm2-sm3-jcs-2026"))
-        .cloned()
+fn select_admission_cryptosuite(
+    requested: &[String],
+    runtime_supported: &[String],
+) -> Option<String> {
+    admission_cryptosuite_priority()
+        .into_iter()
+        .find(|suite| {
+            requested.iter().any(|value| value == suite)
+                && runtime_supported.iter().any(|value| value == suite)
+        })
+        .map(str::to_owned)
+}
+
+fn select_admission_credential_cryptosuites(runtime_supported: &[String]) -> Vec<String> {
+    admission_cryptosuite_priority()
+        .into_iter()
+        .filter(|suite| runtime_supported.iter().any(|value| value == suite))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn admission_cryptosuite_priority() -> [&'static str; 3] {
+    [
+        ADMISSION_EDDSA_CRYPTOSUITE,
+        ADMISSION_SM2_CRYPTOSUITE,
+        ADMISSION_MLDSA44_CRYPTOSUITE,
+    ]
 }
 
 fn admission_credential_requirement(

@@ -76,6 +76,7 @@ use oan_protocol::infrastructure_admission::{
     normalize_https_endpoint, InfrastructureAdmissionBinding,
     InfrastructureAdmissionChallengeRequest, InfrastructureAdmissionGrant,
     InfrastructureAdmissionProof, InfrastructureNodeRole, InfrastructureOperation,
+    ADMISSION_EDDSA_CRYPTOSUITE, ADMISSION_MLDSA44_CRYPTOSUITE, ADMISSION_SM2_CRYPTOSUITE,
     INFRASTRUCTURE_ADMISSION_BINDING_PROFILE, INFRASTRUCTURE_ADMISSION_GRANT_PROFILE,
     MAX_ADMISSION_PRESENTATION_BYTES,
 };
